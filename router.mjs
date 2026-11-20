@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { loadEnv } from './lib/env.mjs';
@@ -38,11 +39,11 @@ const TOKENHARBOR_FREE_MODELS = [
 // OpenRouter free models sequence
 
 // OpenRouter free models sequence (OpenAI format for Cline) - Prioritized by SWE benchmarks, agent capabilities & context
-const OPENROUTER_FALLBACK_MODELS = [
+let OPENROUTER_FALLBACK_MODELS = [
   // Tier 1: Dedicated SWE Agent Specialists (Benchmark leaders: 70.2% Terminal-Bench, 40.4% DeepSWE)
-  'poolside/laguna-s-2.1:free',            // 262k context, 118B MoE (8B active) - Primary SWE model
-  'cohere/north-mini-code:free',           // 256k context, 30B MoE (3B active) - Cohere agentic coder
+  'baidu/ernie-5.5-flash-preview:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free',// 1M context, 550B MoE (55B active) - Frontier reasoning & 1M context
+  'nvidia/nemotron-3.5-super-vl:free',
 
   // Tier 2: 1M & 512k Context MoE Responders
   'nvidia/nemotron-3.5-lightning:free',    // 1M context, 30B MoE (3B active) - Fast reasoning & agent loops
@@ -61,10 +62,9 @@ const OPENROUTER_FALLBACK_MODELS = [
 ];
 
 // OpenRouter free models sequence (Anthropic format for Claude CLI) - Prioritized by SWE & agent capabilities
-const ANTHROPIC_FALLBACK_MODELS = [
+let ANTHROPIC_FALLBACK_MODELS = [
   // Tier 1: Dedicated SWE Agent Specialists
-  'poolside/laguna-s-2.1:free',            // 262k context, 118B MoE - Primary SWE agent
-  'cohere/north-mini-code:free',           // 256k context, 30B MoE - Agentic coding specialist
+  // (removed 2026-11-20: poolside/laguna-s-2.1:free and cohere/north-mini-code:free now return 404 on OpenRouter)
   'nvidia/nemotron-3-ultra-550b-a55b:free',// 1M context, 550B MoE - Frontier reasoning foundation
 
   // Tier 2: 1M & 512k Context High-Throughput Fallbacks
@@ -91,10 +91,8 @@ function chunkArray(array, size = 3) {
 }
 
 // Catalog of models exposed to clients
-const MODEL_CATALOG = [
-  { id: 'free-router', name: 'Auto Free Router (SWE Priority: Laguna S 2.1 -> North Mini Code -> Nemotron 3)', owned_by: 'unified-proxy', provider: 'Unified' },
-  { id: 'poolside/laguna-s-2.1:free', name: 'OpenRouter: Poolside Laguna S 2.1 Free (262k Context, SWE Leader)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'cohere/north-mini-code:free', name: 'OpenRouter: Cohere North Mini Code Free (256k Context, Agentic SWE)', owned_by: 'openrouter', provider: 'OpenRouter' },
+const MODEL_CATALOG_BASE = [
+  { id: 'free-router', name: 'Auto Free Router (SWE Priority: Nemotron 3 Ultra -> Nemotron 3.5 Lightning -> fallbacks)', owned_by: 'unified-proxy', provider: 'Unified' },
   { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'OpenRouter: Nemotron 3 Ultra 550B Free (1M Context, Frontier MoE)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'nvidia/nemotron-3.5-lightning:free', name: 'OpenRouter: Nemotron 3.5 Lightning Free (1M Context, High-Throughput)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'dots-studio/dots-3-note-preview:free', name: 'OpenRouter: Dots3-Note Preview Free (512k Context, 280B MoE)', owned_by: 'openrouter', provider: 'OpenRouter' },
@@ -107,6 +105,31 @@ const MODEL_CATALOG = [
   { id: 'deepseek-v4-flash:free', name: 'TokenHarbor: DeepSeek V4 Flash Free', owned_by: 'tokenharbor', provider: 'TokenHarbor' },
   { id: 'mimo-v2.5:free', name: 'TokenHarbor: MiMo V2.5 Free', owned_by: 'tokenharbor', provider: 'TokenHarbor' }
 ];
+
+// Optional generated cascade (scripts/sync-models.mjs). Falls back to the hardcoded lists above
+// if cascade.json is missing, malformed, or empty - the router must never end up with zero models.
+let MODEL_CATALOG = MODEL_CATALOG_BASE;
+try {
+  const cascadePath = join(__scriptDir, 'cascade.json');
+  if (existsSync(cascadePath)) {
+    const c = JSON.parse(readFileSync(cascadePath, 'utf8'));
+    const valid = (a) => Array.isArray(a) && a.length > 0 && a.every((x) => typeof x === 'string' && x);
+    if (valid(c.anthropic) && valid(c.openrouter)) {
+      ANTHROPIC_FALLBACK_MODELS = c.anthropic;
+      OPENROUTER_FALLBACK_MODELS = c.openrouter;
+      const dynamic = (Array.isArray(c.catalog) ? c.catalog : [])
+        .filter((m) => m && typeof m.id === 'string')
+        .map((m) => ({ id: m.id, name: m.name || m.id, owned_by: 'openrouter', provider: 'OpenRouter' }));
+      const keep = MODEL_CATALOG_BASE.filter((m) => m.id === 'free-router' || m.id === 'openrouter/free' || m.provider === 'TokenHarbor');
+      MODEL_CATALOG = [keep[0], ...dynamic, ...keep.slice(1)];
+      console.log(`[Router] Loaded cascade.json (generated ${c.generated}): ${c.anthropic.length} models.`);
+    } else {
+      console.warn('[Router] cascade.json is invalid/empty - using built-in cascade.');
+    }
+  }
+} catch (e) {
+  console.warn(`[Router] Could not load cascade.json (${e.message}) - using built-in cascade.`);
+}
 
 async function callTokenHarbor(model, payload) {
 
@@ -232,23 +255,23 @@ const server = http.createServer(async (req, res) => {
 
     return res.writeHead(200, { 'Content-Type': 'application/json' })
 
-              .end(JSON.stringify({
+      .end(JSON.stringify({
 
-                status: 'ok',
+        status: 'ok',
 
-                port: Number(PORT),
+        port: Number(PORT),
 
-                providers: {
+        providers: {
 
-                  tokenharbor: Boolean(TOKENHARBOR_API_KEY),
+          tokenharbor: Boolean(TOKENHARBOR_API_KEY),
 
-                  openrouter: Boolean(OPENROUTER_API_KEY)
+          openrouter: Boolean(OPENROUTER_API_KEY)
 
-                },
+        },
 
-                models_count: MODEL_CATALOG.length
+        models_count: MODEL_CATALOG.length
 
-              }));
+      }));
 
   }
 
@@ -258,7 +281,7 @@ const server = http.createServer(async (req, res) => {
 
     return res.writeHead(200, { 'Content-Type': 'application/json' })
 
-              .end(JSON.stringify({ object: 'list', data: MODEL_CATALOG }));
+      .end(JSON.stringify({ object: 'list', data: MODEL_CATALOG }));
 
   }
 
@@ -325,11 +348,11 @@ const server = http.createServer(async (req, res) => {
 
         const isExplicit = requestedModel &&
 
-                           requestedModel !== "free-router" &&
+          requestedModel !== "free-router" &&
 
-                           requestedModel !== "default" &&
+          requestedModel !== "default" &&
 
-                           !requestedModel.startsWith("claude-");
+          !requestedModel.startsWith("claude-");
 
         if (isExplicit && OPENROUTER_API_KEY) {
           console.log(`[Proxy-Messages] Routing directly to model: ${requestedModel}`);
@@ -338,7 +361,7 @@ const server = http.createServer(async (req, res) => {
             if (!upstreamRes.ok) {
               const errText = await upstreamRes.text();
               res.writeHead(upstreamRes.status, { "Content-Type": "application/json" })
-                 .end(JSON.stringify({ type: "error", error: { type: "api_error", message: errText } }));
+                .end(JSON.stringify({ type: "error", error: { type: "api_error", message: errText } }));
               return;
             }
             if (payload.stream === false) {
@@ -347,7 +370,7 @@ const server = http.createServer(async (req, res) => {
               try { data = JSON.parse(rawText); } catch { data = null; }
               if (!data || data.error || data.type !== 'message' || !Array.isArray(data.content)) {
                 res.writeHead(502, { "Content-Type": "application/json" })
-                   .end(JSON.stringify({ type: "error", error: { type: "api_error", message: data?.error?.message || rawText } }));
+                  .end(JSON.stringify({ type: "error", error: { type: "api_error", message: data?.error?.message || rawText } }));
                 return;
               }
               res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
@@ -357,7 +380,7 @@ const server = http.createServer(async (req, res) => {
           } catch (e) {
             console.error(`[Proxy-Messages] Error for ${requestedModel}: ${e.message}`);
             res.writeHead(502, { "Content-Type": "application/json" })
-               .end(JSON.stringify({ type: "error", error: { type: "api_error", message: e.message } }));
+              .end(JSON.stringify({ type: "error", error: { type: "api_error", message: e.message } }));
             return;
           }
         }
@@ -399,7 +422,7 @@ const server = http.createServer(async (req, res) => {
 
         res.writeHead(lastStatus, { "Content-Type": "application/json" })
 
-           .end(JSON.stringify({ type: "error", error: { type: "api_error", message: lastErrorText } }));
+          .end(JSON.stringify({ type: "error", error: { type: "api_error", message: lastErrorText } }));
 
       } catch (err) {
 
@@ -407,7 +430,7 @@ const server = http.createServer(async (req, res) => {
 
         res.writeHead(500, { "Content-Type": "application/json" })
 
-           .end(JSON.stringify({ type: "error", error: { type: "api_error", message: err.message } }));
+          .end(JSON.stringify({ type: "error", error: { type: "api_error", message: err.message } }));
 
       }
 
@@ -445,9 +468,9 @@ const server = http.createServer(async (req, res) => {
 
         const isExplicitTokenHarbor = TOKENHARBOR_FREE_MODELS.includes(requestedModel) ||
 
-                                     requestedModel.startsWith('deepseek-') ||
+          requestedModel.startsWith('deepseek-') ||
 
-                                     requestedModel.startsWith('mimo-');
+          requestedModel.startsWith('mimo-');
 
         if (isExplicitTokenHarbor && TOKENHARBOR_API_KEY) {
 
@@ -494,7 +517,7 @@ const server = http.createServer(async (req, res) => {
 
             res.writeHead(502, { 'Content-Type': 'application/json' })
 
-               .end(JSON.stringify({ error: { message: `TokenHarbor error: ${e.message}` } }));
+              .end(JSON.stringify({ error: { message: `TokenHarbor error: ${e.message}` } }));
 
             return;
 
@@ -510,7 +533,7 @@ const server = http.createServer(async (req, res) => {
 
         const isExplicitOpenRouter = requestedModel.includes('/') ||
 
-                                    OPENROUTER_FALLBACK_MODELS.includes(requestedModel);
+          OPENROUTER_FALLBACK_MODELS.includes(requestedModel);
 
         if (isExplicitOpenRouter && OPENROUTER_API_KEY) {
 
@@ -541,7 +564,7 @@ const server = http.createServer(async (req, res) => {
 
             res.writeHead(502, { 'Content-Type': 'application/json' })
 
-               .end(JSON.stringify({ error: { message: `OpenRouter error: ${e.message}` } }));
+              .end(JSON.stringify({ error: { message: `OpenRouter error: ${e.message}` } }));
 
             return;
 
@@ -645,7 +668,7 @@ const server = http.createServer(async (req, res) => {
 
         res.writeHead(lastStatus, { 'Content-Type': 'application/json' })
 
-           .end(JSON.stringify({ error: { message: lastErrorText } }));
+          .end(JSON.stringify({ error: { message: lastErrorText } }));
 
       } catch (err) {
 
@@ -653,7 +676,7 @@ const server = http.createServer(async (req, res) => {
 
         res.writeHead(500, { 'Content-Type': 'application/json' })
 
-           .end(JSON.stringify({ error: { message: err.message } }));
+          .end(JSON.stringify({ error: { message: err.message } }));
 
       }
 

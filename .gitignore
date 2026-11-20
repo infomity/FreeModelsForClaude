@@ -20,3 +20,5 @@ Thumbs.db
 .idea/
 
 *.bak
+cascade.json 
+cascade.json.tmp 

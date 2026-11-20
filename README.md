@@ -18,22 +18,18 @@ A zero-dependency Node.js proxy server that routes OpenAI-compatible requests (*
 
 ---
 
-## Model Priority Cascades (SWE-First)
+## Model Priority Cascades
 
-Prioritizes verified software-engineering benchmark leaders first, backed by 1M/512k context models:
+The cascade is generated from OpenRouter's live model list by `scripts/sync-models.mjs` and written to `cascade.json` (git-ignored), which `router.mjs` loads at startup. If the file is missing or invalid, the router uses its built-in lists.
 
-| Priority | Model | Context | Specialty / Benchmark |
-| :--- | :--- | :--- | :--- |
-| **1** | `poolside/laguna-s-2.1:free` | 262k | **SWE Leader** (70.2% Terminal-Bench 2.1, 40.4% DeepSWE) |
-| **2** | `cohere/north-mini-code:free` | 256k | Cohere agentic code specialist (30B MoE) |
-| **3** | `nvidia/nemotron-3-ultra-550b-a55b:free` | 1,000,000 | Frontier reasoning foundation (550B MoE) |
-| **4** | `nvidia/nemotron-3.5-lightning:free` | 1,000,000 | Fast low-latency reasoning MoE |
-| **5** | `dots-studio/dots-3-note-preview:free` | 512k | Heavyweight coding MoE (280B MoE) |
-| **6** | `poolside/laguna-xs-2.1:free` | 262k | Lightweight fast coding agent (33B MoE) |
-| **7** | `qwen/qwen3.8-27b:free` | 262k | Dense syntax, reasoning & tool calling |
-| **8** | `nvidia/nemotron-3-super-120b-a12b:free` | 262k | Heavyweight 120B MoE coder |
-| **9** | `inclusionai/ling-3.0-flash-sante:free` | 262k | High-throughput fallback |
-| **10** | `openrouter/free` | 200k | OpenRouter dynamic free auto-router |
+A model is kept only if it is free, text-in/text-out, supports tool calling, has at least 128k context, is at least 7B parameters, is not about to expire, and answers a small live test request. Pinned models (default `nvidia/nemotron-3-ultra-550b-a55b:free`, override with `SYNC_PINNED` in `.env`) go first, then models ordered by context length. `openrouter/free` is always appended as the safety net.
+
+```
+npm run sync:dry   # show the resulting cascade without writing
+npm run sync       # write cascade.json and restart the proxy if the list changed
+```
+
+On Windows, the daily Scheduled Task `OpenRouterProxySync` (04:00) runs the sync.
 
 *(For Cline, models are automatically chunked into 3-model batches. TokenHarbor free models like `deepseek-v4.1-flash:free` are also supported if configured).*
 

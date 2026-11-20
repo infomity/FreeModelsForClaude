@@ -17,6 +17,8 @@
     "proxy:stop": "node scripts/proxy.mjs stop",
     "proxy:restart": "node scripts/proxy.mjs restart",
     "proxy:status": "node scripts/proxy.mjs status",
+    "sync": "node scripts/sync-models.mjs --restart",
+    "sync:dry": "node scripts/sync-models.mjs --dry",
     "autostart:install": "node scripts/proxy.mjs install-autostart",
     "autostart:uninstall": "node scripts/proxy.mjs uninstall-autostart"
   }
