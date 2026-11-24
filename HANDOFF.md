@@ -4,18 +4,20 @@
 Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model `free-router` and cascades through free models.
 - Anthropic Messages endpoint (`/v1/messages`) for Claude Code (`ANTHROPIC_BASE_URL=http://localhost:8081`, `ANTHROPIC_MODEL=free-router`).
 - OpenAI chat endpoint (`/v1/chat/completions`) for Cline; providers: OpenRouter + TokenHarbor.
+- OpenAI Responses endpoint (`/v1/responses`) for OpenAI Codex CLI (`~/.codex/config.toml` or profile `free-router.config.toml`); providers: OpenRouter (`wire_api = "responses"`).
 - Not an MCP server. Keys live in `.env` (never commit).
 
-## Current status (verified 2026-11-21 13:30 local)
-- Repository: `main` branch clean and in sync with `origin/main` (`79eab23`).
-- Proxy running healthy under supervisor on port 8081 (PID 10768), `/health` verified.
+## Current status (verified 2026-11-24 08:42 local)
+- Repository: `main` branch updated with `/v1/responses` support for Codex CLI.
+- Proxy running healthy under supervisor on port 8081, `/health` verified.
 - Live validation verified:
   - Anthropic `/v1/messages` (200 OK via `free-router`, returned `nvidia/nemotron-3-ultra-550b-a55b:free`).
   - OpenAI `/v1/chat/completions` (200 OK via `free-router`, returned `nvidia/nemotron-3-ultra-550b-a55b:free`).
+  - OpenAI `/v1/responses` (200 OK via `free-router` and SSE streaming; Codex CLI live verified with `codex exec -p free-router` and base config).
 - Scheduled tasks verified:
-  - `OpenRouterProxySync`: successfully ran at 04:00 (exit code 0, regenerated `cascade.json`).
-  - `OpenRouterProxyWatchdog`: active and running every 5 min (exit code 0).
-- Workspace: zero-dependency clean state (untracked `package-lock.json` and `node_modules` pruned).
+  - `OpenRouterProxySync`: active (regenerates `cascade.json`).
+  - `OpenRouterProxyWatchdog`: active and running every 5 min.
+- Workspace: zero-dependency clean state.
 
 ## Technical context & Code map
 - `router.mjs` - server, cascades, catalog, `cascade.json` loader.

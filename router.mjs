@@ -239,6 +239,40 @@ async function callOpenRouterMessages(model, payload, anthropicVersion = "2023-0
 
 }
 
+async function callOpenRouterResponses(models, payload) {
+
+  const body = { ...payload };
+
+  delete body.model;
+
+  delete body.store;
+
+  delete body.previous_response_id;
+
+  body.models = Array.isArray(models) ? models : [models];
+
+  return await fetch("https://openrouter.ai/api/v1/responses", {
+
+    method: "POST",
+
+    headers: {
+
+      "Authorization": `Bearer ${OPENROUTER_API_KEY}`,
+
+      "Content-Type": "application/json",
+
+      "HTTP-Referer": "https://github.com/openai/codex",
+
+      "X-Title": "Codex Free Model Proxy"
+
+    },
+
+    body: JSON.stringify(body)
+
+  });
+
+}
+
 const server = http.createServer(async (req, res) => {
 
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -684,6 +718,86 @@ const server = http.createServer(async (req, res) => {
 
     return;
 
+  }
+
+  // -------------------------------------------------------------
+  // 3. OpenAI Responses endpoint for OpenAI Codex CLI
+  // -------------------------------------------------------------
+  if (req.method === 'POST' && req.url.includes('/responses')) {
+    let rawBody = '';
+    req.on('data', chunk => rawBody += chunk);
+    req.on('end', async () => {
+      try {
+        const payload = JSON.parse(rawBody);
+        const requestedModel = (payload.model || '').trim();
+
+        // Direct explicit OpenRouter model
+        const isExplicitOpenRouter = requestedModel &&
+          requestedModel !== 'free-router' &&
+          requestedModel !== 'default' &&
+          !requestedModel.startsWith('gpt-') &&
+          !requestedModel.startsWith('codex-') &&
+          !requestedModel.startsWith('o1') &&
+          !requestedModel.startsWith('o3') &&
+          !requestedModel.startsWith('o4') &&
+          (requestedModel.includes('/') || OPENROUTER_FALLBACK_MODELS.includes(requestedModel));
+
+        if (isExplicitOpenRouter && OPENROUTER_API_KEY) {
+          console.log(`[Proxy-Responses] Routing directly to OpenRouter: ${requestedModel}`);
+          try {
+            const orRes = await callOpenRouterResponses([requestedModel], payload);
+            if (orRes.ok) {
+              console.log(`[Proxy-Responses] OpenRouter (${requestedModel}) succeeded (${orRes.status}). Streaming response.`);
+              return pipeResponse(res, orRes);
+            }
+            const errText = await orRes.text();
+            console.warn(`[Proxy-Responses] OpenRouter (${requestedModel}) error (${orRes.status}): ${errText.slice(0, 150)}`);
+            res.writeHead(orRes.status, { 'Content-Type': 'application/json' }).end(errText);
+            return;
+          } catch (e) {
+            console.error(`[Proxy-Responses] OpenRouter network error: ${e.message}`);
+            res.writeHead(502, { 'Content-Type': 'application/json' })
+              .end(JSON.stringify({ error: { message: `OpenRouter error: ${e.message}` } }));
+            return;
+          }
+        }
+
+        // Virtual 'free-router' / Auto Cascade (Default)
+        console.log(`[Proxy-Responses] Initiating cascade for model '${requestedModel || 'free-router'}'`);
+        let lastErrorText = 'All fallback providers exhausted';
+        let lastStatus = 503;
+
+        if (OPENROUTER_API_KEY) {
+          const modelBatches = chunkArray(OPENROUTER_FALLBACK_MODELS, 3);
+          for (let i = 0; i < modelBatches.length; i++) {
+            const currentBatch = modelBatches[i];
+            console.log(`[Proxy-Responses] Attempting OpenRouter Batch ${i + 1}/${modelBatches.length}: [${currentBatch.join(', ')}]`);
+            try {
+              const orRes = await callOpenRouterResponses(currentBatch, payload);
+              if (orRes.ok) {
+                console.log(`[Proxy-Responses] OpenRouter Batch ${i + 1} SUCCEEDED (200).`);
+                return pipeResponse(res, orRes);
+              }
+              lastStatus = orRes.status;
+              lastErrorText = await orRes.text();
+              console.warn(`[Proxy-Responses] OpenRouter Batch ${i + 1} returned ${lastStatus}: ${lastErrorText.slice(0, 120)}`);
+            } catch (netErr) {
+              console.warn(`[Proxy-Responses] OpenRouter Batch ${i + 1} connection failed: ${netErr.message}`);
+              lastErrorText = netErr.message;
+            }
+          }
+        }
+
+        console.error(`[Proxy-Responses] All cascade providers failed.`);
+        res.writeHead(lastStatus, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ error: { message: lastErrorText } }));
+      } catch (err) {
+        console.error(`[Proxy-Responses] Request parsing exception: ${err.message}`);
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify({ error: { message: err.message } }));
+      }
+    });
+    return;
   }
 
   res.writeHead(404).end();
