@@ -8,7 +8,7 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
 - Not an MCP server. Keys live in `.env` (never commit).
 
 ## Current status (verified 2026-11-28 local)
-- Repository: `main` branch updated with `/v1/responses` support for Codex CLI.
+- Repository: `main` at `747a330`, in sync with `origin/main`. Includes `/v1/responses` support for Codex CLI, the refreshed hardcoded fallback lists, and the `test-all-models.mjs` reporting fix.
 - Proxy running healthy under supervisor on port 8081, `/health` verified.
 - Live validation verified:
   - Anthropic `/v1/messages` (200 OK via `free-router`, returned `nvidia/nemotron-3-ultra-550b-a55b:free`).
@@ -20,6 +20,22 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
   - `OpenRouterProxySync`: active (regenerates `cascade.json`).
   - `OpenRouterProxyWatchdog`: active and running every 5 min.
 - Workspace: zero-dependency clean state.
+
+## Repository hygiene (verified 2026-11-28)
+- Branches: `main` only. `chore/refresh-fallback-lists` and `feat/tokenharbor-unified-proxy`
+  were reviewed, confirmed fully merged into `main` (zero unique commits), and deleted.
+  Both were local-only; neither was ever pushed. Any deleted tip remains recoverable from
+  `main`'s history (`git branch <name> <sha>`).
+- Tags: none. Stashes: none. Worktrees: one (`main`). Submodules: none. Packed refs: none.
+- `git remote prune origin --dry-run`: no stale remote-tracking refs.
+- `git gc --prune=now` run: 3 unreachable blobs pruned (two superseded `test-all-models.mjs`
+  revisions, one superseded `HANDOFF.md`), 122 objects repacked into a single 102 KiB pack.
+  `.git` shrank 503 KB -> 209 KB. `git fsck` clean; HEAD, all 25 commits and every tracked
+  file verified intact afterwards.
+- Removed 4 stale `router_test*.log` files (Nov 21 debug output from an abandoned
+  connection-pooling experiment - see item 3 under Open items). They were untracked and
+  matched the `*.log` ignore rule, so the repo was never affected; this was working-dir
+  tidying only.
 
 ## Technical context & Code map
 - `router.mjs` - server, cascades, catalog, `cascade.json` loader.
