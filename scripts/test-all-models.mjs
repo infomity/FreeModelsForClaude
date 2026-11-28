@@ -30,33 +30,6 @@ try {
   console.warn('Could not load cascade.json:', e.message);
 }
 
-// Hardcoded fallbacks from router.mjs (for comparison)
-const HARDCODED_ANTHROPIC = [
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
-  'nvidia/nemotron-3.5-lightning:free',
-  'dots-studio/dots-3-note-preview:free',
-  'poolside/laguna-xs-2.1:free',
-  'qwen/qwen3.8-27b:free',
-  'nvidia/nemotron-3-super-120b-a12b:free',
-  'inclusionai/ling-3.0-flash-sante:free',
-  'openrouter/free'
-];
-
-const HARDCODED_OPENROUTER = [
-  'baidu/ernie-5.5-flash-preview:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
-  'nvidia/nemotron-3.5-super-vl:free',
-  'nvidia/nemotron-3.5-lightning:free',
-  'dots-studio/dots-3-note-preview:free',
-  'poolside/laguna-xs-2.1:free',
-  'qwen/qwen3.8-27b:free',
-  'nvidia/nemotron-3-super-120b-a12b:free',
-  'inclusionai/ling-3.0-flash-sante:free',
-  'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
-  'openrouter/free'
-];
-
 const PORT = process.env.PORT || 8081;
 const BASE_URL = `http://localhost:${PORT}`;
 

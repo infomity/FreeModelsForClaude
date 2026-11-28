@@ -31,7 +31,7 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
 
 ## Next actions / Open items
 1. Optional: re-enable `google/gemma-4-26b-a4b-it:free` once its upstream stops rate-limiting (remove from `EXCLUDED` in `scripts/sync-models.mjs`, run `npm run sync`).
-2. Optional: refresh the hardcoded fallback lists in `router.mjs` from the current `cascade.json`.
+2. ~~Refresh the hardcoded fallback lists in `router.mjs` from the current `cascade.json`.~~ Done 2026-11-28: `ANTHROPIC_FALLBACK_MODELS`, `OPENROUTER_FALLBACK_MODELS` and `MODEL_CATALOG_BASE` now mirror cascade.json (verified by booting the router without cascade.json on a spare port). The unused `HARDCODED_ANTHROPIC` / `HARDCODED_OPENROUTER` constants in `scripts/test-all-models.mjs` were removed in the same pass.
 3. If re-attempting connection pooling or circuit breakers in the future, avoid passing npm `undici` agents to native `fetch`, fix circuit breaker unblock logic in `selectBestModels`, and pass `res` properly.
 
 ## Runbook

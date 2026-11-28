@@ -38,47 +38,46 @@ const TOKENHARBOR_FREE_MODELS = [
 
 // OpenRouter free models sequence
 
-// OpenRouter free models sequence (OpenAI format for Cline) - Prioritized by SWE benchmarks, agent capabilities & context
+// OpenRouter free models sequence (OpenAI format for Cline).
+// Fallback used only when cascade.json is missing/malformed/empty - the router must never
+// end up with zero models. Mirrors the cascade.json produced by scripts/sync-models.mjs
+// (snapshot 2026-11-27). At runtime these are overwritten from cascade.json when it loads.
 let OPENROUTER_FALLBACK_MODELS = [
-  // Tier 1: Dedicated SWE Agent Specialists (Benchmark leaders: 70.2% Terminal-Bench, 40.4% DeepSWE)
-  'baidu/ernie-5.5-flash-preview:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',// 1M context, 550B MoE (55B active) - Frontier reasoning & 1M context
-  'nvidia/nemotron-3.5-super-vl:free',
+  // Tier 1: 1M+ context frontier MoE
+  'nvidia/nemotron-3-ultra-550b-a55b:free', // 1000k context, 550B MoE (55B active) - frontier reasoning
+  'particle-ai/particle-1:free',            // 1049k context - long-context generalist
+  'baidu/ernie-5.5-flash-preview:free',     // 1024k context, high-throughput
 
-  // Tier 2: 1M & 512k Context MoE Responders
-  'nvidia/nemotron-3.5-lightning:free',    // 1M context, 30B MoE (3B active) - Fast reasoning & agent loops
-  'dots-studio/dots-3-note-preview:free',  // 512k context, 280B MoE (16B active) - Large context coder
-  'poolside/laguna-xs-2.1:free',           // 262k context, 33B MoE (3B active) - Fast agentic coding
+  // Tier 2: 1M context responders
+  'nvidia/nemotron-3.5-super-vl:free',      // 1000k context, vision-language
+  'nvidia/nemotron-3.5-lightning:free',     // 1000k context, 30B MoE (3B active) - fast reasoning & agent loops
 
-  // Tier 3: Lightweight & Syntax Specialists (262k Context)
-  'qwen/qwen3.8-27b:free',                 // 262k context, 27B dense - Flexible thinking & syntax
-  'nvidia/nemotron-3-super-120b-a12b:free',// 262k context, 120B MoE (12B active) - Heavyweight coder
-  'inclusionai/ling-3.0-flash-sante:free', // 262k context, high-throughput fallback
+  // Tier 3: 256k-262k context specialists
+  'recursive/flint-v1.0:free',              // 262k context
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', // 256k context, reasoning
 
-  // Tier 4: General Fallbacks & Dynamic Safety Net
-  'google/gemma-4-31b-it:free',            // 262k context, instruction-tuned
-  'google/gemma-4-26b-a4b-it:free',        // 262k context, instruction-tuned
-  'openrouter/free'                        // Dynamic auto-router fallback
+  // Tier 4: Dynamic auto-router safety net
+  'openrouter/free'                         // Dynamic auto-router fallback
 ];
 
-// OpenRouter free models sequence (Anthropic format for Claude CLI) - Prioritized by SWE & agent capabilities
+// OpenRouter free models sequence (Anthropic format for Claude CLI).
+// Same fallback contract as above: mirrors cascade.json, used only if it cannot be loaded.
 let ANTHROPIC_FALLBACK_MODELS = [
-  // Tier 1: Dedicated SWE Agent Specialists
-  // (removed 2026-11-20: poolside/laguna-s-2.1:free and cohere/north-mini-code:free now return 404 on OpenRouter)
-  'nvidia/nemotron-3-ultra-550b-a55b:free',// 1M context, 550B MoE - Frontier reasoning foundation
+  // Tier 1: 1M+ context frontier MoE
+  'nvidia/nemotron-3-ultra-550b-a55b:free', // 1000k context, 550B MoE - frontier reasoning foundation
+  'particle-ai/particle-1:free',            // 1049k context - long-context generalist
+  'baidu/ernie-5.5-flash-preview:free',     // 1024k context, high-throughput
 
-  // Tier 2: 1M & 512k Context High-Throughput Fallbacks
-  'nvidia/nemotron-3.5-lightning:free',    // 1M context, fast reasoning
-  'dots-studio/dots-3-note-preview:free',  // 512k context, 280B MoE
-  'poolside/laguna-xs-2.1:free',           // 262k context, 33B MoE lightweight coder
+  // Tier 2: 1M context responders
+  'nvidia/nemotron-3.5-super-vl:free',      // 1000k context, vision-language
+  'nvidia/nemotron-3.5-lightning:free',     // 1000k context, fast reasoning
 
-  // Tier 3: Lightweight & Syntax Specialists (262k Context)
-  'qwen/qwen3.8-27b:free',                 // 262k context, reasoning & syntax
-  'nvidia/nemotron-3-super-120b-a12b:free',// 262k context, 120B MoE coder
-  'inclusionai/ling-3.0-flash-sante:free', // 262k context, high-throughput fallback
+  // Tier 3: 256k-262k context specialists
+  'recursive/flint-v1.0:free',              // 262k context
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', // 256k context, reasoning
 
-  // Tier 4: Dynamic Auto Safety Net
-  'openrouter/free'                        // Dynamic auto-router fallback
+  // Tier 4: Dynamic auto safety net
+  'openrouter/free'                         // Dynamic auto-router fallback
 ];
 
 // Split array into chunks of up to 3 items (OpenRouter maximum)
@@ -90,16 +89,19 @@ function chunkArray(array, size = 3) {
   return chunks;
 }
 
-// Catalog of models exposed to clients
+// Catalog of models exposed to clients. Mirrors cascade.json's catalog (snapshot 2026-11-27);
+// used as-is only when cascade.json cannot be loaded. Entries for 'free-router',
+// 'openrouter/free' and all TokenHarbor models are always kept and merged with the
+// dynamic catalog at load time (see `keep` below).
 const MODEL_CATALOG_BASE = [
   { id: 'free-router', name: 'Auto Free Router (SWE Priority: Nemotron 3 Ultra -> Nemotron 3.5 Lightning -> fallbacks)', owned_by: 'unified-proxy', provider: 'Unified' },
-  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'OpenRouter: Nemotron 3 Ultra 550B Free (1M Context, Frontier MoE)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'nvidia/nemotron-3.5-lightning:free', name: 'OpenRouter: Nemotron 3.5 Lightning Free (1M Context, High-Throughput)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'dots-studio/dots-3-note-preview:free', name: 'OpenRouter: Dots3-Note Preview Free (512k Context, 280B MoE)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'poolside/laguna-xs-2.1:free', name: 'OpenRouter: Poolside Laguna XS 2.1 Free (262k Context, Lightweight Coder)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'qwen/qwen3.8-27b:free', name: 'OpenRouter: Qwen 3.8 27B Free (262k Context, Reasoning & Syntax)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'nvidia/nemotron-3-super-120b-a12b:free', name: 'OpenRouter: Nemotron 3 Super 120B Free (262k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'inclusionai/ling-3.0-flash-sante:free', name: 'OpenRouter: Ling 3.0 Flash Sante Free (262k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'OpenRouter: NVIDIA: Nemotron 3 Ultra (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'particle-ai/particle-1:free', name: 'OpenRouter: Particle AI: Particle-1 (free) (1049k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'baidu/ernie-5.5-flash-preview:free', name: 'OpenRouter: Baidu: ERNIE-5.5-Flash-Preview (free) (1024k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'nvidia/nemotron-3.5-super-vl:free', name: 'OpenRouter: NVIDIA: Nemotron 3.5 Super VL (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'nvidia/nemotron-3.5-lightning:free', name: 'OpenRouter: NVIDIA: Nemotron 3.5 Lightning (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'recursive/flint-v1.0:free', name: 'OpenRouter: Recursive: Flint (free) (262k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
+  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', name: 'OpenRouter: NVIDIA: Nemotron 3 Nano Omni (free) (256k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'openrouter/free', name: 'OpenRouter: Auto Free Router', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'deepseek-v4.1-flash:free', name: 'TokenHarbor: DeepSeek V4.1 Flash Free (1M Context)', owned_by: 'tokenharbor', provider: 'TokenHarbor' },
   { id: 'deepseek-v4-flash:free', name: 'TokenHarbor: DeepSeek V4 Flash Free', owned_by: 'tokenharbor', provider: 'TokenHarbor' },
