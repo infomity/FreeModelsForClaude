@@ -273,6 +273,235 @@ async function callOpenRouterResponses(models, payload) {
 
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages <-> OpenAI Chat Completions translation.
+// TokenHarbor only exposes an OpenAI-style /v1/chat/completions endpoint, so the
+// /v1/messages handler translates to/from that shape to serve deepseek/mimo.
+// ---------------------------------------------------------------------------
+
+function textFromBlocks(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+  return '';
+}
+
+function anthropicToOpenAIPayload(payload) {
+  const out = { model: payload.model };
+  if (payload.stream != null) out.stream = payload.stream;
+  if (payload.max_tokens != null) out.max_tokens = payload.max_tokens;
+  if (payload.temperature != null) out.temperature = payload.temperature;
+  if (payload.top_p != null) out.top_p = payload.top_p;
+  if (payload.top_k != null) out.top_k = payload.top_k;
+  if (payload.stop_sequences) out.stop = payload.stop_sequences;
+
+  const messages = [];
+  if (payload.system) {
+    const sys = textFromBlocks(payload.system);
+    if (sys) messages.push({ role: 'system', content: sys });
+  }
+
+  for (const m of payload.messages || []) {
+    if (m.role === 'user') {
+      const content = m.content;
+      if (typeof content === 'string') {
+        messages.push({ role: 'user', content });
+      } else if (Array.isArray(content)) {
+        for (const b of content) {
+          if (b && b.type === 'tool_result') {
+            messages.push({ role: 'tool', tool_call_id: b.tool_use_id, content: textFromBlocks(b.content) });
+          }
+        }
+        const text = content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+        if (text) messages.push({ role: 'user', content: text });
+      }
+    } else if (m.role === 'assistant') {
+      const content = m.content;
+      let text = '';
+      const toolCalls = [];
+      if (typeof content === 'string') {
+        text = content;
+      } else if (Array.isArray(content)) {
+        text = content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+        for (const b of content) {
+          if (b && b.type === 'tool_use') {
+            toolCalls.push({ id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input || {}) } });
+          }
+        }
+      }
+      const msg = { role: 'assistant', content: text || null };
+      if (toolCalls.length) msg.tool_calls = toolCalls;
+      messages.push(msg);
+    }
+  }
+  out.messages = messages;
+
+  if (Array.isArray(payload.tools) && payload.tools.length) {
+    out.tools = payload.tools.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description || '', parameters: t.input_schema || { type: 'object', properties: {} } },
+    }));
+  }
+  if (payload.tool_choice) {
+    const tc = payload.tool_choice;
+    if (tc.type === 'auto') out.tool_choice = 'auto';
+    else if (tc.type === 'any') out.tool_choice = 'required';
+    else if (tc.type === 'tool' && tc.name) out.tool_choice = { type: 'function', function: { name: tc.name } };
+  }
+  return out;
+}
+
+function openAIToAnthropicMessage(data, fallbackModel) {
+  const choice = (data.choices && data.choices[0]) || {};
+  const msg = choice.message || {};
+  const content = [];
+  if (msg.content) content.push({ type: 'text', text: msg.content });
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      let input = {};
+      try { input = JSON.parse(tc.function?.arguments || '{}'); } catch { input = {}; }
+      content.push({ type: 'tool_use', id: tc.id || 'toolu_' + Date.now(), name: tc.function?.name || '', input });
+    }
+  }
+  if (!content.length) content.push({ type: 'text', text: '' });
+  const stopMap = { stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'end_turn' };
+  return {
+    id: data.id || 'msg_' + Date.now(),
+    type: 'message',
+    role: 'assistant',
+    content,
+    model: data.model || fallbackModel,
+    stop_reason: stopMap[choice.finish_reason] || 'end_turn',
+    stop_sequence: null,
+    usage: { input_tokens: data.usage?.prompt_tokens || 0, output_tokens: data.usage?.completion_tokens || 0 },
+  };
+}
+
+// Streams an OpenAI SSE body from TokenHarbor and re-emits it as Anthropic SSE.
+async function pipeOpenAIToAnthropicStream(res, upstreamRes, model) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+  });
+
+  const reader = upstreamRes.body.getReader();
+  const decoder = new TextDecoder();
+  const createdId = 'msg_' + Date.now();
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+
+  let buf = '';
+  let messageStarted = false;
+  let textBlockIndex = -1;
+  let nextIndex = 0;
+  const toolBlocks = new Map();
+  let finishReason = null;
+  let usage = null;
+
+  const startMessage = () => {
+    if (messageStarted) return;
+    messageStarted = true;
+    send('message_start', {
+      type: 'message_start',
+      message: { id: createdId, type: 'message', role: 'assistant', content: [], model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+    });
+  };
+
+  const openTextBlock = () => {
+    if (textBlockIndex >= 0) return;
+    textBlockIndex = nextIndex++;
+    send('content_block_start', { type: 'content_block_start', index: textBlockIndex, content_block: { type: 'text', text: '' } });
+  };
+
+  const closeTextBlock = () => {
+    if (textBlockIndex < 0) return;
+    send('content_block_stop', { type: 'content_block_stop', index: textBlockIndex });
+    textBlockIndex = -1;
+  };
+
+  const handleDelta = (delta) => {
+    if (!delta) return;
+    startMessage();
+    if (typeof delta.content === 'string' && delta.content.length) {
+      openTextBlock();
+      send('content_block_delta', { type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: delta.content } });
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const oaiIdx = tc.index ?? 0;
+        if (!toolBlocks.has(oaiIdx)) {
+          closeTextBlock();
+          const idx = nextIndex++;
+          toolBlocks.set(oaiIdx, { idx, partial: '' });
+          send('content_block_start', {
+            type: 'content_block_start',
+            index: idx,
+            content_block: { type: 'tool_use', id: tc.id || 'toolu_' + Date.now() + '_' + oaiIdx, name: tc.function?.name || '', input: {} },
+          });
+        }
+        const entry = toolBlocks.get(oaiIdx);
+        if (tc.function?.arguments) {
+          entry.partial += tc.function.arguments;
+          send('content_block_delta', { type: 'content_block_delta', index: entry.idx, delta: { type: 'input_json_delta', partial_json: tc.function.arguments } });
+        }
+      }
+    }
+  };
+
+  const processLine = (line) => {
+    const t = line.trim();
+    if (!t || t.startsWith(':') || !t.startsWith('data:')) return;
+    const dataStr = t.slice(5).trim();
+    if (dataStr === '[DONE]') return;
+    let json;
+    try { json = JSON.parse(dataStr); } catch { return; }
+    if (json.usage) usage = json.usage;
+    const choice = json.choices && json.choices[0];
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    if (choice.delta) handleDelta(choice.delta);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        processLine(line);
+      }
+    }
+    if (buf.trim()) processLine(buf);
+
+    startMessage();
+    closeTextBlock();
+    for (const entry of toolBlocks.values()) send('content_block_stop', { type: 'content_block_stop', index: entry.idx });
+    const stopMap = { stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', function_call: 'tool_use', content_filter: 'end_turn' };
+    send('message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: stopMap[finishReason] || 'end_turn', stop_sequence: null },
+      usage: { output_tokens: usage?.completion_tokens || 0 },
+    });
+    send('message_stop', { type: 'message_stop' });
+    res.end();
+  } catch (e) {
+    console.warn('[Proxy-Messages] TokenHarbor stream error: ' + e.message);
+    try {
+      startMessage();
+      closeTextBlock();
+      send('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } });
+      send('message_stop', { type: 'message_stop' });
+    } catch { /* ignore */ }
+    res.end();
+  }
+}
+
 const server = http.createServer(async (req, res) => {
 
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -341,6 +570,11 @@ const server = http.createServer(async (req, res) => {
 
         const anthropicVersion = req.headers["anthropic-version"] || "2023-06-01";
 
+        // TokenHarbor free models are served via OpenAI translation (Anthropic -> OpenAI)
+        const isExplicitTokenHarbor = TOKENHARBOR_FREE_MODELS.includes(requestedModel) ||
+          requestedModel.startsWith('deepseek-') ||
+          requestedModel.startsWith('mimo-');
+
         // Auto Mode safety classifier handling for Claude Code
         const isClassifier = payload.querySource === "auto_mode" || requestedModel === "claude-sonnet-5";
         if (isClassifier && SAFETY_CLASSIFIER_MODEL === "auto-approve") {
@@ -378,6 +612,57 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
+        // Direct explicit TokenHarbor model (Anthropic Messages -> OpenAI translation)
+        if (isExplicitTokenHarbor && TOKENHARBOR_API_KEY) {
+          console.log(`[Proxy-Messages] Routing directly to TokenHarbor: ${requestedModel}`);
+          try {
+            const wantStream = payload.stream !== false;
+            const thPayload = anthropicToOpenAIPayload({ ...payload, model: requestedModel, stream: wantStream });
+            const thRes = await callTokenHarbor(requestedModel, thPayload);
+            if (thRes.ok) {
+              if (wantStream) {
+                console.log(`[Proxy-Messages] TokenHarbor (${requestedModel}) succeeded. Streaming.`);
+                return pipeOpenAIToAnthropicStream(res, thRes, requestedModel);
+              }
+              const data = await thRes.json().catch(() => null);
+              const msg = data ? openAIToAnthropicMessage(data, requestedModel) : null;
+              if (msg && msg.type === "message" && Array.isArray(msg.content)) {
+                if (payload.stream === false) {
+                  res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
+                  return res.end(JSON.stringify(msg));
+                }
+                // client wants SSE: emit the full Anthropic message as a single SSE sequence
+                res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
+                const sse = (event, data) => res.write(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`);
+                sse("message_start", { type: "message_start", message: { id: msg.id, type: "message", role: "assistant", content: [], model: msg.model, stop_reason: null, usage: { input_tokens: msg.usage.input_tokens, output_tokens: 0 } } });
+                msg.content.forEach((block, i) => {
+                  sse("content_block_start", { type: "content_block_start", index: i, content_block: block.type === "text" ? { type: "text", text: "" } : { type: "tool_use", id: block.id, name: block.name, input: {} } });
+                  if (block.type === "text" && block.text) {
+                    sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "text_delta", text: block.text } });
+                  } else if (block.type === "tool_use") {
+                    sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+                  }
+                  sse("content_block_stop", { type: "content_block_stop", index: i });
+                });
+                sse("message_delta", { type: "message_delta", delta: { stop_reason: msg.stop_reason, stop_sequence: null }, usage: { output_tokens: msg.usage.output_tokens } });
+                sse("message_stop", { type: "message_stop" });
+                return res.end();
+              }
+              console.warn('[Proxy-Messages] TokenHarbor returned non-message body; falling back to cascade.');
+            } else {
+              const errText = await thRes.text();
+              console.warn(`[Proxy-Messages] TokenHarbor (${requestedModel}) error (${thRes.status}): ${errText.slice(0, 150)}`);
+              // fall through to cascade below
+            }
+          } catch (e) {
+            console.error('[Proxy-Messages] TokenHarbor network error: ' + e.message);
+            // fall through to cascade below
+          }
+        }
+
         // Direct explicit model
 
         const isExplicit = requestedModel &&
@@ -386,7 +671,9 @@ const server = http.createServer(async (req, res) => {
 
           requestedModel !== "default" &&
 
-          !requestedModel.startsWith("claude-");
+          !requestedModel.startsWith("claude-") &&
+
+          !isExplicitTokenHarbor;
 
         if (isExplicit && OPENROUTER_API_KEY) {
           console.log(`[Proxy-Messages] Routing directly to model: ${requestedModel}`);
@@ -423,8 +710,9 @@ const server = http.createServer(async (req, res) => {
         console.log(`[Proxy-Messages] Cascading Anthropic Messages for '${requestedModel || "free-router"}'`);
         let lastErrorText = "All fallback providers exhausted";
         let lastStatus = 503;
+        // Phase 1: OpenRouter free models (tried first, one at a time)
         for (const candidateModel of ANTHROPIC_FALLBACK_MODELS) {
-          console.log(`[Proxy-Messages] Trying candidate model: ${candidateModel}`);
+          console.log(`[Proxy-Messages] [Cascade 1/2] Trying candidate model: ${candidateModel}`);
           try {
             const upstreamRes = await callOpenRouterMessages(candidateModel, payload, anthropicVersion);
             if (upstreamRes.ok) {
@@ -453,9 +741,41 @@ const server = http.createServer(async (req, res) => {
             lastErrorText = netErr.message;
           }
         }
+        // Phase 2: TokenHarbor free models (if key present)
+        if (TOKENHARBOR_API_KEY) {
+          for (const thModel of TOKENHARBOR_FREE_MODELS) {
+            console.log(`[Proxy-Messages] [Cascade 2/2] Attempting TokenHarbor: ${thModel}`);
+            try {
+              const wantStream = payload.stream !== false;
+              const thPayload = anthropicToOpenAIPayload({ ...payload, model: thModel, stream: wantStream });
+              const thRes = await callTokenHarbor(thModel, thPayload);
+              if (thRes.ok) {
+                if (wantStream) {
+                  console.log(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) SUCCEEDED. Streaming.`);
+                  return pipeOpenAIToAnthropicStream(res, thRes, thModel);
+                }
+                const data = await thRes.json().catch(() => null);
+                const msg = data ? openAIToAnthropicMessage(data, thModel) : null;
+                if (msg && msg.type === "message" && Array.isArray(msg.content)) {
+                  console.log(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) SUCCEEDED (200).`);
+                  res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
+                  return res.end(JSON.stringify(msg));
+                }
+                console.warn(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) malformed body; continuing.`);
+              } else {
+                lastStatus = thRes.status;
+                lastErrorText = await thRes.text();
+                console.warn(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) ${thRes.status}: ${lastErrorText.slice(0, 120)}`);
+              }
+            } catch (netErr) {
+              console.warn(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) network error: ${netErr.message}`);
+              lastErrorText = netErr.message;
+            }
+          }
+        }
 
+        console.error(`[Proxy-Messages] All cascade providers failed.`);
         res.writeHead(lastStatus, { "Content-Type": "application/json" })
-
           .end(JSON.stringify({ type: "error", error: { type: "api_error", message: lastErrorText } }));
 
       } catch (err) {

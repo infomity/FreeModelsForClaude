@@ -31,6 +31,11 @@ const MIN_CONTEXT = opt('min-context', 128000);
 const EXPIRY_BUFFER_MS = 3 * 24 * 3600 * 1000;
 const PINNED = (process.env.SYNC_PINNED || 'nvidia/nemotron-3-ultra-550b-a55b:free')
   .split(',').map((s) => s.trim()).filter(Boolean);
+// Models never admitted to the cascade (e.g. flaky upstreams). Override/extend via SYNC_EXCLUDE in .env.
+const EXCLUDED = new Set([
+  'google/gemma-4-26b-a4b-it:free', // excluded 2026-11-28: persistent upstream 429 (shared_pool)
+  ...(process.env.SYNC_EXCLUDE || '').split(',').map((s) => s.trim()).filter(Boolean),
+]);
 const SAFETY_NET = 'openrouter/free';
 const KEY = process.env.OPENROUTER_API_KEY || '';
 
@@ -41,7 +46,7 @@ const isFree = (m) =>
   (Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0);
 
 function eligible(m) {
-  if (m.id === SAFETY_NET || !isFree(m)) return false;
+  if (m.id === SAFETY_NET || EXCLUDED.has(m.id) || !isFree(m)) return false;
   const arch = m.architecture || {};
   if (!(arch.output_modalities || []).includes('text')) return false;
   if (!(arch.input_modalities || []).includes('text')) return false;

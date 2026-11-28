@@ -24,14 +24,29 @@ The cascade is generated from OpenRouter's live model list by `scripts/sync-mode
 
 A model is kept only if it is free, text-in/text-out, supports tool calling, has at least 128k context, is at least 7B parameters, is not about to expire, and answers a small live test request. Pinned models (default `nvidia/nemotron-3-ultra-550b-a55b:free`, override with `SYNC_PINNED` in `.env`) go first, then models ordered by context length. `openrouter/free` is always appended as the safety net.
 
+Flaky upstreams can be permanently kept out of the cascade with `SYNC_EXCLUDE` in `.env` (comma-separated model IDs). Models excluded this way are never admitted by sync, even when they pass the live test:
+
+```env
+SYNC_EXCLUDE=google/gemma-4-26b-a4b-it:free
+```
+
+**Cascade order — Claude Code (Anthropic Messages):**
+1. OpenRouter free models tried first (one at a time, in `cascade.json` order).
+2. TokenHarbor free models tried second (`deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `mimo-v2.5:free` — if `TOKENHARBOR_API_KEY` is set).
+3. Exhaustion returns an error.
+
+**Cascade order — Cline (OpenAI Chat Completions):**
+1. TokenHarbor free models tried first (if `TOKENHARBOR_API_KEY` is set).
+2. OpenRouter free models tried second, chunked into batches of up to 3 (see `chunkArray` in `router.mjs`).
+3. Exhaustion returns an error.
+
 ```
 npm run sync:dry   # show the resulting cascade without writing
 npm run sync       # write cascade.json and restart the proxy if the list changed
+npm run test:models # live-test every cascade model on both endpoints
 ```
 
 On Windows, the daily Scheduled Task `OpenRouterProxySync` (04:00) runs the sync.
-
-*(For Cline, models are automatically chunked into 3-model batches. TokenHarbor free models like `deepseek-v4.1-flash:free` are also supported if configured).*
 
 ---
 
