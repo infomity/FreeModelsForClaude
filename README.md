@@ -61,7 +61,7 @@ If using an AI coding agent (**Claude Code**, **Cline**, **Codex CLI**, **Cursor
 > **Agent Prompt:**
 > 
 > ```text
-> Clone https://github.com/infomity/FreeModelsForClaude.git, set up the .env file from .env.example, start the background proxy service, and configure my coding tool to use it.
+> If not already cloned, clone https://github.com/infomity/FreeModelsForClaude.git, set up the .env file from .env.example, start the background proxy service, and configure my coding tool to use it.
 > 
 > Critical Decisions — Before proceeding, ask me:
 > 1. What is my OpenRouter API Key (sk-or-v1-...)? (Required for OpenRouter free models; prompt me to input it so it can be saved to .env)
@@ -70,13 +70,13 @@ If using an AI coding agent (**Claude Code**, **Cline**, **Codex CLI**, **Cursor
 > 
 > Once I provide those answers:
 > - Save the API key(s) to .env (and ensure PORT=8081).
-> - Start the background proxy daemon using `node scripts/proxy.mjs start`.
+> - Start the background proxy daemon using `node scripts/proxy.mjs start` (if your agent shell kills detached child processes on exit, run `node scripts/proxy.mjs run` as a managed background/daemon process instead).
 > - Verify the service is healthy at http://localhost:8081/health.
-> - Configure the requested client(s):
->   * Claude Code: Set ANTHROPIC_BASE_URL="http://localhost:8081", ANTHROPIC_AUTH_TOKEN="dummy", ANTHROPIC_API_KEY="", and ANTHROPIC_MODEL="free-router" in ~/.claude/settings.json or .claude/settings.local.json.
+> - Configure the requested client(s) by merging into existing config files (do not overwrite unrelated settings; resolve home cross-platform via `~`, `$HOME`, or `%USERPROFILE%`):
+>   * Claude Code: Set ANTHROPIC_BASE_URL="http://localhost:8081", ANTHROPIC_AUTH_TOKEN="dummy", ANTHROPIC_API_KEY="", and ANTHROPIC_MODEL="free-router" under `env` in ~/.claude/settings.json or .claude/settings.local.json.
 >   * Cline: Set API Provider to "OpenAI Compatible", Base URL to "http://localhost:8081/v1", Model ID to "free-router", and API Key to "dummy".
->   * Codex CLI: Configure ~/.codex/config.toml (base config or a `free-router` profile) with base_url = "http://localhost:8081/v1", wire_api = "responses", and model = "free-router".
-> - Run a test prompt through the client to confirm free-tier routing is functional.
+>   * Codex CLI: Add `[model_providers.free-router]` (`name = "Free Router Proxy"`, `base_url = "http://localhost:8081/v1"`, `wire_api = "responses"`) to ~/.codex/config.toml, and create ~/.codex/free-router.config.toml with `model_provider = "free-router"` and `model = "free-router"` (do not use legacy `[profiles.free-router]` in config.toml).
+> - Run a non-interactive test prompt through each configured client to confirm free-tier routing is functional (for Codex CLI, close stdin and pass `--skip-git-repo-check`, e.g. `echo "" | codex exec --skip-git-repo-check -p free-router "Say hello in 3 words"`).
 > ```
 
 ---
@@ -140,22 +140,29 @@ In **Cline Settings** -> **API Provider**:
 - **Model ID**: `free-router`
 
 ### 3. OpenAI Codex CLI
-Add a provider and profile to `~/.codex/config.toml`:
+Add the provider to `~/.codex/config.toml` (or `%USERPROFILE%\.codex\config.toml` on Windows):
 
 ```toml
 [model_providers.free-router]
 name = "Free Router Proxy"
 base_url = "http://localhost:8081/v1"
 wire_api = "responses"
+```
 
-[profiles.free-router]
+Create the profile file `~/.codex/free-router.config.toml` (newer Codex CLI rejects legacy `[profiles.*]` tables in `config.toml`):
+
+```toml
 model_provider = "free-router"
 model = "free-router"
 ```
 
 Test Codex CLI:
 ```bash
-codex exec -p free-router "Say hello in 3 words"
+# macOS / Linux
+codex exec --skip-git-repo-check -p free-router "Say hello in 3 words" < /dev/null
+
+# Windows PowerShell
+"" | codex exec --skip-git-repo-check -p free-router "Say hello in 3 words"
 ```
 
 ---
