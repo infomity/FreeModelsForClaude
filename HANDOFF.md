@@ -7,15 +7,14 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
 - OpenAI Responses endpoint (`/v1/responses`) for OpenAI Codex CLI (`~/.codex/config.toml` or profile `free-router.config.toml`); providers: OpenRouter (`wire_api = "responses"`).
 - Not an MCP server. Keys live in `.env` (never commit).
 
-## Current status (verified 2026-11-28 local)
-- Repository: `main` at `747a330`, in sync with `origin/main`. Includes `/v1/responses` support for Codex CLI, the refreshed hardcoded fallback lists, and the `test-all-models.mjs` reporting fix.
+## Current status (verified 2026-11-29 local)
+- Repository: `main` at `73ea0ad`, in sync with `origin/main` (`git@github.com:infomity/FreeModelsForClaude.git`). Includes `/v1/responses` support for Codex CLI, refreshed fallback lists, `test-all-models.mjs` reporting fix, and updated `README.md` (new repo URL, Codex CLI `free-router.config.toml`, TokenHarbor setup).
 - Proxy running healthy under supervisor on port 8081, `/health` verified.
-- Live validation verified:
-  - Anthropic `/v1/messages` (200 OK via `free-router`, returned `nvidia/nemotron-3-ultra-550b-a55b:free`).
-  - OpenAI `/v1/chat/completions` (200 OK via `free-router`, returned `nvidia/nemotron-3-ultra-550b-a55b:free`).
-  - OpenAI `/v1/responses` (200 OK via `free-router` and SSE streaming; Codex CLI live verified with `codex exec -p free-router` and base config).
-  - TokenHarbor via Claude harness: verified on both endpoints (dashboard free-model data sharing enabled 2026-11-28); deepseek-v4.1-flash, deepseek-v4-flash, mimo-v2.5 all return 200 on `/v1/messages` (translation) and `/v1/chat/completions`.
-  - Full cascade sweep (`npm run test:models`): all models healthy except `google/gemma-4-26b-a4b-it:free` (persistent upstream 429) — excluded from cascade via `SYNC_EXCLUDE`/hardcoded set in `scripts/sync-models.mjs` and removed from `cascade.json`.
+- Live validation verified (2026-11-29):
+  - Claude Code (`claude -p "Say hello in 3 words"`): 200 OK via `free-router` (exit 0).
+  - Codex CLI (`codex exec --skip-git-repo-check -p free-router "Say hello in 3 words"`): 200 OK via `free_router_proxy` / `free-router` (exit 0).
+  - Cascade sweep (`node scripts/test-all-models.mjs`): 20/24 reachable; all 6 TokenHarbor checks passed (`deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `mimo-v2.5:free`); 4 transient upstream 429s (`google/gemma-4-31b-it:free` on both endpoints, `particle-ai/particle-1:free` on `/v1/messages`, `baidu/ernie-5.5-flash-preview:free` on `/v1/chat/completions`).
+  - `google/gemma-4-26b-a4b-it:free` remains excluded from cascade via `SYNC_EXCLUDE`/hardcoded set in `scripts/sync-models.mjs`.
 - Scheduled tasks verified:
   - `OpenRouterProxySync`: active (regenerates `cascade.json`).
   - `OpenRouterProxyWatchdog`: active and running every 5 min.
