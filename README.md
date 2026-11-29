@@ -1,6 +1,6 @@
-# Unified Free Model Proxy for Cline & Claude CLI
+# Unified Free Model Proxy for Claude CLI, Cline & Codex CLI
 
-A zero-dependency Node.js proxy server that routes OpenAI-compatible requests (**Cline**) and Anthropic Messages requests (**Claude CLI / Claude Code**) to **OpenRouter free-tier models** with automatic failover, SWE-first prioritization, and multi-batch recovery.
+A zero-dependency Node.js proxy server that routes Anthropic Messages (**Claude CLI / Claude Code**), OpenAI Chat Completions (**Cline**), and OpenAI Responses (**OpenAI Codex CLI**) requests to **OpenRouter** and **TokenHarbor** free-tier models with automatic failover, SWE-first prioritization, and multi-batch recovery.
 
 <p align="center">
   <img src="assets/claude_cli.png" alt="Claude CLI with Free Model Proxy" width="100%" />
@@ -11,7 +11,7 @@ A zero-dependency Node.js proxy server that routes OpenAI-compatible requests (*
 ## Why Use This?
 
 - **Zero Dropped Agent Loops**: Automatically intercepts rate limits (`429`) or server overloads (`503`) and cascades to the next best free model without breaking agent workflows.
-- **Dual Protocol Support**: Exposes both `/v1/chat/completions` (OpenAI format for Cline) and `/v1/messages` (Anthropic format with native SSE streaming for Claude Code).
+- **Triple Protocol Support**: Exposes `/v1/messages` (Anthropic format with native SSE streaming and TokenHarbor translation for Claude Code), `/v1/chat/completions` (OpenAI format for Cline), and `/v1/responses` (OpenAI Responses API for Codex CLI).
 - **Bypasses 3-Model Limits**: OpenRouter limits fallback arrays to 3 models per request; this proxy seamlessly handles 10+ models across sequential multi-batch retries.
 - **Auto Mode Fast-Path**: Intercepts Claude Code's repetitive safety classifier checks (`claude-sonnet-5`), auto-approving in <20ms with 0 tokens to preserve free rate limits.
 - **Zero External Dependencies**: Pure Node.js (v18+) using native `fetch` and streams—no `npm install` needed. Works identically on Windows, macOS, and Linux.
@@ -40,6 +40,10 @@ SYNC_EXCLUDE=google/gemma-4-26b-a4b-it:free
 2. OpenRouter free models tried second, chunked into batches of up to 3 (see `chunkArray` in `router.mjs`).
 3. Exhaustion returns an error.
 
+**Cascade order — Codex CLI (OpenAI Responses `/v1/responses`):**
+1. OpenRouter free models tried in batches of up to 3 (`cascade.json` order).
+2. Exhaustion returns an error.
+
 ```
 npm run sync:dry   # show the resulting cascade without writing
 npm run sync       # write cascade.json and restart the proxy if the list changed
@@ -52,24 +56,26 @@ On Windows, the daily Scheduled Task `OpenRouterProxySync` (04:00) runs the sync
 
 ## 🤖 1-Prompt Autonomous Agent Setup
 
-If using an AI coding agent (**Claude Code**, **Cline**, **Cursor**, **Antigravity**, **Roo Code**, etc.), paste this prompt into your agent to clone, install, configure, and launch the proxy automatically:
+If using an AI coding agent (**Claude Code**, **Cline**, **Codex CLI**, **Cursor**, **Antigravity**, **Roo Code**, etc.), paste this prompt into your agent to clone, install, configure, and launch the proxy automatically:
 
 > **Agent Prompt:**
 > 
 > ```text
-> Clone https://github.com/hissain/FreeModelsForCline.git, set up the .env file from .env.example, start the background proxy service, and configure my coding tool to use it.
+> Clone https://github.com/infomity/FreeModelsForClaude.git, set up the .env file from .env.example, start the background proxy service, and configure my coding tool to use it.
 > 
 > Critical Decisions — Before proceeding, ask me:
 > 1. What is my OpenRouter API Key (sk-or-v1-...)? (Required for OpenRouter free models; prompt me to input it so it can be saved to .env)
-> 2. Which client should be configured: Claude Code, Cline, or both?
+> 2. Do I also have an optional TokenHarbor API Key (TOKENHARBOR_API_KEY)? (Skip if none)
+> 3. Which client(s) should be configured: Claude Code, Cline, Codex CLI, or all?
 > 
 > Once I provide those answers:
-> - Save the API key to .env (and ensure PORT=8081).
+> - Save the API key(s) to .env (and ensure PORT=8081).
 > - Start the background proxy daemon using `node scripts/proxy.mjs start`.
 > - Verify the service is healthy at http://localhost:8081/health.
 > - Configure the requested client(s):
->   * Claude Code: Set ANTHROPIC_BASE_URL="http://localhost:8081" and ANTHROPIC_MODEL="free-router" in ~/.claude/settings.json or .claude/settings.local.json.
->   * Cline: Set Base URL to "http://localhost:8081/v1", Model ID to "free-router", and API Key to "dummy".
+>   * Claude Code: Set ANTHROPIC_BASE_URL="http://localhost:8081", ANTHROPIC_AUTH_TOKEN="dummy", ANTHROPIC_API_KEY="", and ANTHROPIC_MODEL="free-router" in ~/.claude/settings.json or .claude/settings.local.json.
+>   * Cline: Set API Provider to "OpenAI Compatible", Base URL to "http://localhost:8081/v1", Model ID to "free-router", and API Key to "dummy".
+>   * Codex CLI: Configure ~/.codex/config.toml (base config or a `free-router` profile) with base_url = "http://localhost:8081/v1", wire_api = "responses", and model = "free-router".
 > - Run a test prompt through the client to confirm free-tier routing is functional.
 > ```
 
@@ -81,9 +87,10 @@ If using an AI coding agent (**Claude Code**, **Cline**, **Cursor**, **Antigravi
 ```bash
 npm run init        # or: node scripts/proxy.mjs init
 ```
-Add your key to `.env`:
+Add your key(s) to `.env`:
 ```env
 OPENROUTER_API_KEY=sk-or-v1-your-key-here
+# TOKENHARBOR_API_KEY=your-tokenharbor-api-key-here  # Optional
 PORT=8081
 SAFETY_CLASSIFIER_MODEL=auto-approve
 ```
@@ -131,6 +138,25 @@ In **Cline Settings** -> **API Provider**:
 - **Base URL**: `http://localhost:8081/v1`
 - **API Key**: `dummy`
 - **Model ID**: `free-router`
+
+### 3. OpenAI Codex CLI
+Add a provider and profile to `~/.codex/config.toml`:
+
+```toml
+[model_providers.free-router]
+name = "Free Router Proxy"
+base_url = "http://localhost:8081/v1"
+wire_api = "responses"
+
+[profiles.free-router]
+model_provider = "free-router"
+model = "free-router"
+```
+
+Test Codex CLI:
+```bash
+codex exec -p free-router "Say hello in 3 words"
+```
 
 ---
 
