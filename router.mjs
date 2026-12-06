@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -504,7 +505,74 @@ async function pipeOpenAIToAnthropicStream(res, upstreamRes, model) {
   }
 }
 
+// -------------------------------------------------------------
+// Gemini API (api2harness) passthrough
+// Requests whose model is gemini-* (e.g. 'gemini-api-harness') are forwarded verbatim to the
+// api2harness proxy (key rotation + tier fallback live there). Everything else is untouched.
+// Disable with API2HARNESS_ENABLED=0; point elsewhere with API2HARNESS_URL.
+// -------------------------------------------------------------
+const A2H_URL = (process.env.API2HARNESS_URL || 'http://127.0.0.1:8917').replace(/\/+$/, '');
+const A2H_ENABLED = !/^(0|false|off|no)$/i.test(process.env.API2HARNESS_ENABLED || '1');
+const A2H_PATH = /^\/(?:v1\/)?(?:messages|responses|chat\/completions)(?:[/?]|$)/;
+const isGeminiModel = (m) => typeof m === 'string' && (m === 'gemini-api-harness' || m.startsWith('gemini-'));
+
+const geminiCache = { at: 0, list: [] };
+async function geminiCatalog() {
+  if (!A2H_ENABLED) return [];
+  if (Date.now() - geminiCache.at < 30_000) return geminiCache.list;
+  try {
+    const r = await fetch(`${A2H_URL}/v1/models`, { signal: AbortSignal.timeout(1500) });
+    if (r.ok) {
+      const body = await r.json();
+      geminiCache.list = (Array.isArray(body.data) ? body.data : [])
+        .filter((m) => m && typeof m.id === 'string')
+        .map((m) => ({ id: m.id, name: `Gemini API: ${m.id}`, owned_by: 'gemini', provider: 'Gemini' }));
+    }
+  } catch { /* keep the last known list; retry after the TTL */ }
+  geminiCache.at = Date.now();
+  return geminiCache.list;
+}
+
+function forwardToGemini(req, res, buf) {
+  const u = new URL(req.url, `${A2H_URL}/`);
+  const headers = { ...req.headers, 'content-length': Buffer.byteLength(buf) };
+  delete headers.host;
+  delete headers.connection;
+  delete headers['transfer-encoding'];
+  const up = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: 'POST', headers }, (upRes) => {
+    res.writeHead(upRes.statusCode || 502, upRes.headers);
+    upRes.pipe(res);
+    res.on('close', () => { if (!upRes.complete) up.destroy(); });
+  });
+  up.on('error', (e) => {
+    console.error(`[Proxy-Gemini] upstream error: ${e.message}`);
+    if (res.headersSent) return res.end();
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: `api2harness unreachable at ${A2H_URL}: ${e.message}` } }));
+  });
+  up.end(buf);
+}
+
+// Returns 'handled' when the request was forwarded, otherwise the request to continue with
+// (a replayable copy when the body had to be read to inspect the model).
+async function routeGemini(req, res) {
+  if (!A2H_ENABLED || req.method !== 'POST' || !A2H_PATH.test(req.url || '')) return req;
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const buf = Buffer.concat(chunks);
+  let model = '';
+  try { model = String(JSON.parse(buf.toString('utf8')).model || '').trim(); } catch { /* not JSON: let the normal handlers reject it */ }
+  if (isGeminiModel(model)) {
+    console.log(`[Proxy-Gemini] ${req.method} ${req.url} model=${model} -> ${A2H_URL}`);
+    forwardToGemini(req, res, buf);
+    return 'handled';
+  }
+  return Object.assign(Readable.from([buf]), { method: req.method, url: req.url, headers: req.headers });
+}
+
 const server = http.createServer(async (req, res) => {
+
+  { const routed = await routeGemini(req, res); if (routed === 'handled') return; req = routed; }
 
   res.setHeader('Access-Control-Allow-Origin', '*');
 
@@ -530,7 +598,9 @@ const server = http.createServer(async (req, res) => {
 
           tokenharbor: Boolean(TOKENHARBOR_API_KEY),
 
-          openrouter: Boolean(OPENROUTER_API_KEY)
+          openrouter: Boolean(OPENROUTER_API_KEY),
+
+          gemini: A2H_ENABLED
 
         },
 
@@ -546,7 +616,7 @@ const server = http.createServer(async (req, res) => {
 
     return res.writeHead(200, { 'Content-Type': 'application/json' })
 
-      .end(JSON.stringify({ object: 'list', data: MODEL_CATALOG }));
+      .end(JSON.stringify({ object: 'list', data: [...MODEL_CATALOG, ...(await geminiCatalog())] }));
 
   }
 
