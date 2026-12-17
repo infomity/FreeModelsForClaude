@@ -30,6 +30,24 @@ Flaky upstreams can be permanently kept out of the cascade with `SYNC_EXCLUDE` i
 SYNC_EXCLUDE=google/gemma-4-26b-a4b-it:free
 ```
 
+**Upstream liveness guards (all endpoints).**
+
+Free upstreams sometimes answer `200` and then send nothing but keep-alive pings. Before
+this was handled, such a stream was piped straight to the client, so the client hung with no
+way to fall back to the next model. Three guards now apply:
+
+- **Header timeout** (`UPSTREAM_HEADER_TIMEOUT_MS`, default `20000`): the upstream must send
+  response headers within this window, otherwise the candidate is skipped.
+- **Content timeout** (`UPSTREAM_CONTENT_TIMEOUT_MS`, default `45000`): a streaming (`text/event-stream`)
+  response is held back until it produces real content. A body made up only of SSE comments
+  (`: OPENROUTER PROCESSING`), `{"type":"ping"}` pings, or `data: [DONE]` is treated as no
+  content and the cascade moves on. The window is deliberately wider than the ~25s first-token
+  latency seen on slow free reasoning models.
+- **Idle timeout** (`UPSTREAM_IDLE_TIMEOUT_MS`, default `60000`): once a stream is committed,
+  a mid-flight stall aborts the response instead of hanging the client forever.
+
+Non-streaming (JSON) responses are never held back — they are piped straight through.
+
 **Cascade order — Claude Code (Anthropic Messages):**
 1. OpenRouter free models tried first (one at a time, in `cascade.json` order).
 2. TokenHarbor free models tried second (`deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `mimo-v2.5:free` — if `TOKENHARBOR_API_KEY` is set).

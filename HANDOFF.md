@@ -8,6 +8,27 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
 - Not an MCP server. Keys live in `.env` (never commit).
 - Gemini passthrough (added 2026-12-06, committed 2026-12-07, in `router.mjs`: `routeGemini`/`forwardToGemini`/`geminiCatalog`): POSTs to `/v1/messages`, `/v1/responses`, `/v1/chat/completions` whose `model` is `gemini-api-harness` or `gemini-*` are forwarded verbatim to the api2harness proxy (`API2HARNESS_URL`, default `http://127.0.0.1:8917`; `API2HARNESS_ENABLED=0` disables). `/models` and `/v1/models` append api2harness's models (30s cache, last-known list kept if it is down; provider label `Gemini`). `/health` shows `providers.gemini`. Everything else follows the original handlers (body is buffered and replayed). Key rotation/tier fallback/429 handling stay in `../api2harness`; if 8917 is down, gemini requests get a 502 (`api2harness unreachable`). Verified 2026-12-06: throwaway instance on 8099 (discovery, gemini chat/completions + messages 200, bad-JSON replay reaches original handler), then 8081 restarted; free-router chat/completions still 200. Use via Claude Code: `ANTHROPIC_MODEL=gemini-api-harness` against 8081.
 
+## Keep-alive hang fix (2026-12-18)
+
+- **Problem:** `free-router` on `/v1/responses` and `/v1/messages` could hang indefinitely. An OpenRouter
+  batch returned `200` and then emitted only keep-alives, and because there was no content guard the
+  response was piped straight through, so the cascade never fell back.
+- **Dead ids removed** from `OPENROUTER_FALLBACK_MODELS`, `ANTHROPIC_FALLBACK_MODELS` and `MODEL_CATALOG_BASE`
+  (all three returned 404 from OpenRouter): `particle-ai/particle-1:free`,
+  `baidu/ernie-5.5-flash-preview:free`, `recursive/flint-v1.0:free`. Cascade is now
+  `nemotron-3-ultra` → `nemotron-3.5-super-vl` → `nemotron-3.5-lightning` → `nemotron-3-nano-omni-30b-a3b-reasoning` → `openrouter/free`.
+- **Liveness guards added** to `router.mjs`: `fetchWithHeaderTimeout` (header deadline on every upstream call),
+  `awaitUpstreamContent`/`isKeepAliveOnly` (hold an SSE stream until real content arrives; comments,
+  `{"type":"ping"}` and `[DONE]` do not count), `pipeGuardedResponse` (idle watchdog once committed), and
+  `commitUpstream`/`guardUpstream` used at every pipe site. Timeouts are env-tunable:
+  `UPSTREAM_HEADER_TIMEOUT_MS=20000`, `UPSTREAM_CONTENT_TIMEOUT_MS=45000`, `UPSTREAM_IDLE_TIMEOUT_MS=60000`.
+- **Verified** on the OCI VM: unit tests for the guard helpers; a mock upstream (200 + endless keep-alives)
+  showed `/v1/responses`, `/v1/messages` and the cascade batch all failing over to the next candidate in
+  3s with zero keep-alive bytes leaking to the client; idle watchdog aborted a stalled stream at the
+  configured 2s in test; and live 8081 regression on all three endpoints plus a non-streaming call.
+  Real `[Proxy] Messages ...: no content within 45000ms - failing over.` observed against OpenRouter.
+- **Known limit:** `free-router` on `/v1/responses` still uses OpenRouter only (no TokenHarbor phase).
+
 ## Current status (verified 2026-11-29 local)
 - Repository: `main` at `73ea0ad`, in sync with `origin/main` (`git@github.com:infomity/FreeModelsForClaude.git`). Includes `/v1/responses` support for Codex CLI, refreshed fallback lists, `test-all-models.mjs` reporting fix, and updated `README.md` (new repo URL, Codex CLI `free-router.config.toml`, TokenHarbor setup).
 - Proxy running healthy under supervisor on port 8081, `/health` verified.

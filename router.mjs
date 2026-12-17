@@ -16,6 +16,17 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
 const TOKENHARBOR_API_KEY = process.env.TOKENHARBOR_API_KEY || '';
 const SAFETY_CLASSIFIER_MODEL = process.env.SAFETY_CLASSIFIER_MODEL || 'auto-approve';
 
+// Upstream liveness guards. OpenRouter free batches can answer 200 and then emit nothing
+// but keep-alive pings, which used to hang the client because there was no fallback.
+// - header timeout: upstream must send response headers within this window
+// - content timeout: upstream must send real (non keep-alive) content within this window.
+//   Kept above the ~25s first-token latency observed on slow free reasoning models so a
+//   merely slow model is not falsely abandoned.
+// - idle timeout: once committed, the stream is cut if it stalls this long mid-flight
+const UPSTREAM_HEADER_TIMEOUT_MS = Number(process.env.UPSTREAM_HEADER_TIMEOUT_MS || 20000);
+const UPSTREAM_CONTENT_TIMEOUT_MS = Number(process.env.UPSTREAM_CONTENT_TIMEOUT_MS || 45000);
+const UPSTREAM_IDLE_TIMEOUT_MS = Number(process.env.UPSTREAM_IDLE_TIMEOUT_MS || 60000);
+
 if (!OPENROUTER_API_KEY && !TOKENHARBOR_API_KEY) {
 
   console.error('[Router] ERROR: Neither OPENROUTER_API_KEY nor TOKENHARBOR_API_KEY is set.');
@@ -47,15 +58,12 @@ const TOKENHARBOR_FREE_MODELS = [
 let OPENROUTER_FALLBACK_MODELS = [
   // Tier 1: 1M+ context frontier MoE
   'nvidia/nemotron-3-ultra-550b-a55b:free', // 1000k context, 550B MoE (55B active) - frontier reasoning
-  'particle-ai/particle-1:free',            // 1049k context - long-context generalist
-  'baidu/ernie-5.5-flash-preview:free',     // 1024k context, high-throughput
 
   // Tier 2: 1M context responders
   'nvidia/nemotron-3.5-super-vl:free',      // 1000k context, vision-language
   'nvidia/nemotron-3.5-lightning:free',     // 1000k context, 30B MoE (3B active) - fast reasoning & agent loops
 
   // Tier 3: 256k-262k context specialists
-  'recursive/flint-v1.0:free',              // 262k context
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', // 256k context, reasoning
 
   // Tier 4: Dynamic auto-router safety net
@@ -67,15 +75,12 @@ let OPENROUTER_FALLBACK_MODELS = [
 let ANTHROPIC_FALLBACK_MODELS = [
   // Tier 1: 1M+ context frontier MoE
   'nvidia/nemotron-3-ultra-550b-a55b:free', // 1000k context, 550B MoE - frontier reasoning foundation
-  'particle-ai/particle-1:free',            // 1049k context - long-context generalist
-  'baidu/ernie-5.5-flash-preview:free',     // 1024k context, high-throughput
 
   // Tier 2: 1M context responders
   'nvidia/nemotron-3.5-super-vl:free',      // 1000k context, vision-language
   'nvidia/nemotron-3.5-lightning:free',     // 1000k context, fast reasoning
 
   // Tier 3: 256k-262k context specialists
-  'recursive/flint-v1.0:free',              // 262k context
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', // 256k context, reasoning
 
   // Tier 4: Dynamic auto safety net
@@ -98,11 +103,8 @@ function chunkArray(array, size = 3) {
 const MODEL_CATALOG_BASE = [
   { id: 'free-router', name: 'Auto Free Router (SWE Priority: Nemotron 3 Ultra -> Nemotron 3.5 Lightning -> fallbacks)', owned_by: 'unified-proxy', provider: 'Unified' },
   { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'OpenRouter: NVIDIA: Nemotron 3 Ultra (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'particle-ai/particle-1:free', name: 'OpenRouter: Particle AI: Particle-1 (free) (1049k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'baidu/ernie-5.5-flash-preview:free', name: 'OpenRouter: Baidu: ERNIE-5.5-Flash-Preview (free) (1024k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'nvidia/nemotron-3.5-super-vl:free', name: 'OpenRouter: NVIDIA: Nemotron 3.5 Super VL (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'nvidia/nemotron-3.5-lightning:free', name: 'OpenRouter: NVIDIA: Nemotron 3.5 Lightning (free) (1000k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
-  { id: 'recursive/flint-v1.0:free', name: 'OpenRouter: Recursive: Flint (free) (262k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', name: 'OpenRouter: NVIDIA: Nemotron 3 Nano Omni (free) (256k Context)', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'openrouter/free', name: 'OpenRouter: Auto Free Router', owned_by: 'openrouter', provider: 'OpenRouter' },
   { id: 'deepseek-v4.1-flash:free', name: 'TokenHarbor: DeepSeek V4.1 Flash Free (1M Context)', owned_by: 'tokenharbor', provider: 'TokenHarbor' },
@@ -135,13 +137,28 @@ try {
   console.warn(`[Router] Could not load cascade.json (${e.message}) - using built-in cascade.`);
 }
 
+// fetch() wrapper that aborts if response HEADERS do not arrive within the header timeout.
+// The timer is cleared as soon as headers are in, so long streams are unaffected.
+async function fetchWithHeaderTimeout(url, options, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTREAM_HEADER_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (e) {
+    if (controller.signal.aborted) throw new Error(`${label}: no response headers within ${UPSTREAM_HEADER_TIMEOUT_MS}ms`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callTokenHarbor(model, payload) {
 
   const body = { ...payload, model };
 
   delete body.models;
 
-  return await fetch('https://tokenharbor.ai/v1/chat/completions', {
+  return await fetchWithHeaderTimeout('https://tokenharbor.ai/v1/chat/completions', {
 
     method: 'POST',
 
@@ -157,7 +174,7 @@ async function callTokenHarbor(model, payload) {
 
     body: JSON.stringify(body)
 
-  });
+  }, `TokenHarbor ${model}`);
 
 }
 
@@ -169,7 +186,7 @@ async function callOpenRouter(models, payload) {
 
   body.models = Array.isArray(models) ? models : [models];
 
-  return await fetch('https://openrouter.ai/api/v1/chat/completions', {
+  return await fetchWithHeaderTimeout('https://openrouter.ai/api/v1/chat/completions', {
 
     method: 'POST',
 
@@ -187,7 +204,7 @@ async function callOpenRouter(models, payload) {
 
     body: JSON.stringify(body)
 
-  });
+  }, `OpenRouter chat [${Array.isArray(models) ? models.join(',') : models}]`);
 
 }
 
@@ -213,13 +230,158 @@ function pipeResponse(res, upstreamRes) {
 
 }
 
+// ---------------------------------------------------------------------------
+// Upstream liveness guards (keep-alive-only hang)
+// An upstream can answer 200 and then send nothing but SSE comments (e.g.
+// ": OPENROUTER PROCESSING") forever. Piping that straight to the client makes
+// the client hang with no way to fall back. The helpers below hold the response
+// back until real content shows up, so a dead candidate can still be skipped.
+// ---------------------------------------------------------------------------
+
+// True when a single SSE line carries no real payload (comment, ping, empty data).
+function isKeepAliveLine(line) {
+  const l = line.trim();
+  if (!l) return true;
+  if (l.startsWith(':')) return true;                 // SSE comment, e.g. ": OPENROUTER PROCESSING"
+  if (l === 'event: ping') return true;
+  if (l === 'data: [DONE]') return true;
+  if (!l.startsWith('data:')) return true;            // bare "event: <name>" lines announce, they carry no payload
+  const payload = l.slice(5).trim();
+  if (!payload) return true;
+  try {
+    const j = JSON.parse(payload);
+    // Anthropic and OpenAI both send {"type":"ping"} as pure keep-alive.
+    if (j && j.type === 'ping') return true;
+  } catch { return false; }
+  return false;
+}
+
+// True when every non-empty line is a comment / ping, i.e. no real payload at all.
+function isKeepAliveOnly(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return true;
+  return lines.every(isKeepAliveLine);
+}
+
+// Waits (up to timeoutMs) for the first non keep-alive chunk.
+// Resolves to { ok: true, reader, chunks, prefix } or { ok: false, reason }.
+// `chunks` holds the raw bytes consumed so far, so callers replay them exactly - decoding
+// to a string and re-encoding would corrupt a multi-byte character split across chunks.
+// `prefix` is the decoded view used only for classification.
+async function awaitUpstreamContent(upstreamRes, timeoutMs, label) {
+  if (!upstreamRes.body) return { ok: false, reason: 'empty body' };
+  const reader = upstreamRes.body.getReader();
+  const decoder = new TextDecoder();
+  const deadline = Date.now() + timeoutMs;
+  const chunks = [];
+  let prefix = '';
+  try {
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`no content within ${timeoutMs}ms`);
+      let timer;
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`no content within ${timeoutMs}ms`)), remaining);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (chunk.done) break;
+      chunks.push(chunk.value);
+      prefix += decoder.decode(chunk.value, { stream: true });
+      if (!isKeepAliveOnly(prefix)) return { ok: true, reader, chunks, prefix };
+    }
+    // Stream closed without ever sending real content.
+    if (isKeepAliveOnly(prefix)) throw new Error('stream closed with keep-alives only');
+    return { ok: true, reader, chunks, prefix };
+  } catch (e) {
+    try { await reader.cancel(); } catch { /* ignore */ }
+    console.warn(`[Proxy] ${label}: ${e.message} - failing over.`);
+    return { ok: false, reason: e.message };
+  }
+}
+
+// Commits an upstream response to the client. SSE streams are held until real content
+// arrives (so keep-alive-only upstreams can still be failed over) and are then streamed
+// under an idle watchdog; non-streaming bodies are piped straight through.
+// Returns false when nothing could be committed (caller may fall back to the next candidate).
+async function commitUpstream(res, upstreamRes, label) {
+  const contentType = upstreamRes.headers.get('content-type') || '';
+  if (!/event-stream/i.test(contentType)) {
+    await pipeResponse(res, upstreamRes);
+    return true;
+  }
+  const guard = await awaitUpstreamContent(upstreamRes, UPSTREAM_CONTENT_TIMEOUT_MS, label);
+  if (!guard.ok) return false;
+  await pipeGuardedResponse(res, upstreamRes, guard, label);
+  return true;
+}
+
+// Same guard, but for callers that need the (still unparsed) body rather than a
+// passthrough pipe - e.g. the Anthropic/Responses translators. Returns a Response whose
+// body replays the buffered prefix followed by the rest of the upstream stream.
+async function guardUpstream(upstreamRes, label) {
+  const contentType = upstreamRes.headers.get('content-type') || '';
+  if (!/event-stream/i.test(contentType)) return upstreamRes;
+  const guard = await awaitUpstreamContent(upstreamRes, UPSTREAM_CONTENT_TIMEOUT_MS, label);
+  if (!guard.ok) return null;
+  let first = guard.chunks;
+  const body = new ReadableStream({
+    async pull(controller) {
+      if (first.length) {
+        for (const c of first) controller.enqueue(c);
+        first = [];
+        return;
+      }
+      const { value, done } = await guard.reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel() { try { guard.reader.cancel(); } catch { /* ignore */ } },
+  });
+  return new Response(body, { status: upstreamRes.status, headers: upstreamRes.headers });
+}
+
+// Writes the upstream status/headers plus the buffered prefix, then streams the rest
+// with an idle watchdog, so a mid-flight stall cannot hang the client forever.
+async function pipeGuardedResponse(res, upstreamRes, guard, label) {
+  const headers = Object.fromEntries(upstreamRes.headers.entries());
+  delete headers['content-encoding'];
+  delete headers['content-length'];
+  delete headers['transfer-encoding'];
+  res.writeHead(upstreamRes.status, headers);
+  for (const c of guard.chunks) res.write(Buffer.from(c));
+
+  let idleTimer = null;
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } };
+
+  try {
+    while (true) {
+      clearIdle();
+      idleTimer = setTimeout(() => {
+        console.warn(`[Proxy] ${label}: stream idle for ${UPSTREAM_IDLE_TIMEOUT_MS}ms - aborting.`);
+        try { guard.reader.cancel(); } catch { /* ignore */ }
+      }, UPSTREAM_IDLE_TIMEOUT_MS);
+      const { value, done } = await guard.reader.read();
+      if (done) break;
+      res.write(Buffer.from(value));
+    }
+    clearIdle();
+    res.end();
+  } catch (e) {
+    clearIdle();
+    console.warn(`[Proxy] ${label}: stream aborted: ${e.message}`);
+    try { res.end(); } catch { /* ignore */ }
+  }
+}
+
 async function callOpenRouterMessages(model, payload, anthropicVersion = "2023-06-01") {
 
   const body = { ...payload, model };
 
   delete body.models;
 
-  return await fetch("https://openrouter.ai/api/v1/messages", {
+  return await fetchWithHeaderTimeout("https://openrouter.ai/api/v1/messages", {
 
     method: "POST",
 
@@ -239,7 +401,7 @@ async function callOpenRouterMessages(model, payload, anthropicVersion = "2023-0
 
     body: JSON.stringify(body)
 
-  });
+  }, `OpenRouter messages ${model}`);
 
 }
 
@@ -255,7 +417,7 @@ async function callOpenRouterResponses(models, payload) {
 
   body.models = Array.isArray(models) ? models : [models];
 
-  return await fetch("https://openrouter.ai/api/v1/responses", {
+  return await fetchWithHeaderTimeout("https://openrouter.ai/api/v1/responses", {
 
     method: "POST",
 
@@ -273,7 +435,7 @@ async function callOpenRouterResponses(models, payload) {
 
     body: JSON.stringify(body)
 
-  });
+  }, `OpenRouter responses [${Array.isArray(models) ? models.join(',') : models}]`);
 
 }
 
@@ -693,38 +855,46 @@ const server = http.createServer(async (req, res) => {
             const thPayload = anthropicToOpenAIPayload({ ...payload, model: requestedModel, stream: wantStream });
             const thRes = await callTokenHarbor(requestedModel, thPayload);
             if (thRes.ok) {
+              let guardFailed = false;
               if (wantStream) {
                 console.log(`[Proxy-Messages] TokenHarbor (${requestedModel}) succeeded. Streaming.`);
-                return pipeOpenAIToAnthropicStream(res, thRes, requestedModel);
+                const guarded = await guardUpstream(thRes, `TokenHarbor ${requestedModel}`);
+                if (guarded) return pipeOpenAIToAnthropicStream(res, guarded, requestedModel);
+                console.warn(`[Proxy-Messages] TokenHarbor (${requestedModel}) sent no content; falling back to cascade.`);
+                guardFailed = true;
               }
-              const data = await thRes.json().catch(() => null);
-              const msg = data ? openAIToAnthropicMessage(data, requestedModel) : null;
-              if (msg && msg.type === "message" && Array.isArray(msg.content)) {
-                if (payload.stream === false) {
-                  res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
-                  return res.end(JSON.stringify(msg));
-                }
-                // client wants SSE: emit the full Anthropic message as a single SSE sequence
-                res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
-                const sse = (event, data) => res.write(`event: ${event}
+              if (guardFailed) {
+                // body is already consumed/aborted; skip the JSON path and fall through to cascade
+              } else {
+                const data = await thRes.json().catch(() => null);
+                const msg = data ? openAIToAnthropicMessage(data, requestedModel) : null;
+                if (msg && msg.type === "message" && Array.isArray(msg.content)) {
+                  if (payload.stream === false) {
+                    res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
+                    return res.end(JSON.stringify(msg));
+                  }
+                  // client wants SSE: emit the full Anthropic message as a single SSE sequence
+                  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive" });
+                  const sse = (event, data) => res.write(`event: ${event}
 data: ${JSON.stringify(data)}
 
 `);
-                sse("message_start", { type: "message_start", message: { id: msg.id, type: "message", role: "assistant", content: [], model: msg.model, stop_reason: null, usage: { input_tokens: msg.usage.input_tokens, output_tokens: 0 } } });
-                msg.content.forEach((block, i) => {
-                  sse("content_block_start", { type: "content_block_start", index: i, content_block: block.type === "text" ? { type: "text", text: "" } : { type: "tool_use", id: block.id, name: block.name, input: {} } });
-                  if (block.type === "text" && block.text) {
-                    sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "text_delta", text: block.text } });
-                  } else if (block.type === "tool_use") {
-                    sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
-                  }
-                  sse("content_block_stop", { type: "content_block_stop", index: i });
-                });
-                sse("message_delta", { type: "message_delta", delta: { stop_reason: msg.stop_reason, stop_sequence: null }, usage: { output_tokens: msg.usage.output_tokens } });
-                sse("message_stop", { type: "message_stop" });
-                return res.end();
+                  sse("message_start", { type: "message_start", message: { id: msg.id, type: "message", role: "assistant", content: [], model: msg.model, stop_reason: null, usage: { input_tokens: msg.usage.input_tokens, output_tokens: 0 } } });
+                  msg.content.forEach((block, i) => {
+                    sse("content_block_start", { type: "content_block_start", index: i, content_block: block.type === "text" ? { type: "text", text: "" } : { type: "tool_use", id: block.id, name: block.name, input: {} } });
+                    if (block.type === "text" && block.text) {
+                      sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "text_delta", text: block.text } });
+                    } else if (block.type === "tool_use") {
+                      sse("content_block_delta", { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+                    }
+                    sse("content_block_stop", { type: "content_block_stop", index: i });
+                  });
+                  sse("message_delta", { type: "message_delta", delta: { stop_reason: msg.stop_reason, stop_sequence: null }, usage: { output_tokens: msg.usage.output_tokens } });
+                  sse("message_stop", { type: "message_stop" });
+                  return res.end();
+                }
+                console.warn('[Proxy-Messages] TokenHarbor returned non-message body; falling back to cascade.');
               }
-              console.warn('[Proxy-Messages] TokenHarbor returned non-message body; falling back to cascade.');
             } else {
               const errText = await thRes.text();
               console.warn(`[Proxy-Messages] TokenHarbor (${requestedModel}) error (${thRes.status}): ${errText.slice(0, 150)}`);
@@ -770,7 +940,8 @@ data: ${JSON.stringify(data)}
               res.writeHead(200, { "Content-Type": "application/json", "anthropic-version": anthropicVersion });
               return res.end(JSON.stringify(data));
             }
-            return pipeResponse(res, upstreamRes);
+            await commitUpstream(res, upstreamRes, `Messages ${requestedModel}`);
+            return;
           } catch (e) {
             console.error(`[Proxy-Messages] Error for ${requestedModel}: ${e.message}`);
             res.writeHead(502, { "Content-Type": "application/json" })
@@ -804,7 +975,11 @@ data: ${JSON.stringify(data)}
                 return res.end(JSON.stringify(data));
               }
               console.log(`[Proxy-Messages] Model (${candidateModel}) SUCCEEDED (${upstreamRes.status}). Streaming response.`);
-              return pipeResponse(res, upstreamRes);
+              const committed = await commitUpstream(res, upstreamRes, `Messages ${candidateModel}`);
+              if (committed !== false) return;
+              lastStatus = 504;
+              lastErrorText = `Model (${candidateModel}) returned no content (keep-alive only)`;
+              continue;
             }
             lastStatus = upstreamRes.status;
             lastErrorText = await upstreamRes.text();
@@ -825,7 +1000,12 @@ data: ${JSON.stringify(data)}
               if (thRes.ok) {
                 if (wantStream) {
                   console.log(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) SUCCEEDED. Streaming.`);
-                  return pipeOpenAIToAnthropicStream(res, thRes, thModel);
+                  const guarded = await guardUpstream(thRes, `TokenHarbor ${thModel}`);
+                  if (guarded) return pipeOpenAIToAnthropicStream(res, guarded, thModel);
+                  console.warn(`[Proxy-Messages] [Cascade 2/2] TokenHarbor (${thModel}) sent no content; continuing.`);
+                  lastStatus = 504;
+                  lastErrorText = `TokenHarbor ${thModel}: no content (keep-alive only)`;
+                  continue;
                 }
                 const data = await thRes.json().catch(() => null);
                 const msg = data ? openAIToAnthropicMessage(data, thModel) : null;
@@ -910,7 +1090,8 @@ data: ${JSON.stringify(data)}
             if (thRes.ok) {
 
               console.log(`[Proxy] TokenHarbor (${requestedModel}) succeeded (${thRes.status}). Streaming response.`);
-              return pipeResponse(res, thRes);
+              await commitUpstream(res, thRes, `TokenHarbor ${requestedModel}`);
+              return;
 
             }
 
@@ -928,7 +1109,8 @@ data: ${JSON.stringify(data)}
 
               if (fbRes.ok) {
 
-                return pipeResponse(res, fbRes);
+                await commitUpstream(res, fbRes, 'TokenHarbor fallback deepseek-v4-flash:free');
+                return;
 
               }
 
@@ -973,7 +1155,8 @@ data: ${JSON.stringify(data)}
             if (orRes.ok) {
 
               console.log(`[Proxy] OpenRouter (${requestedModel}) succeeded (${orRes.status}). Streaming response.`);
-              return pipeResponse(res, orRes);
+              await commitUpstream(res, orRes, `OpenRouter ${requestedModel}`);
+              return;
 
             }
 
@@ -1026,7 +1209,11 @@ data: ${JSON.stringify(data)}
               if (thRes.ok) {
 
                 console.log(`[Proxy] [Cascade 1/2] TokenHarbor (${thModel}) SUCCEEDED (200).`);
-                return pipeResponse(res, thRes);
+                const committed = await commitUpstream(res, thRes, `TokenHarbor ${thModel}`);
+                if (committed !== false) return;
+                lastStatus = 504;
+                lastErrorText = `TokenHarbor ${thModel}: no content (keep-alive only)`;
+                continue;
 
               }
 
@@ -1067,7 +1254,11 @@ data: ${JSON.stringify(data)}
               if (orRes.ok) {
 
                 console.log(`[Proxy] [Cascade 2/2] OpenRouter Batch ${i + 1} SUCCEEDED (200).`);
-                return pipeResponse(res, orRes);
+                const committed = await commitUpstream(res, orRes, `Cascade Batch ${i + 1}`);
+                if (committed !== false) return;
+                lastStatus = 504;
+                lastErrorText = `OpenRouter Batch ${i + 1} returned no content (keep-alive only)`;
+                continue;
 
               }
 
@@ -1138,7 +1329,14 @@ data: ${JSON.stringify(data)}
             const thRes = await callTokenHarbor(requestedModel, body);
             if (thRes.ok) {
               console.log(`[Proxy-Responses] TokenHarbor (${requestedModel}) succeeded. Streaming.`);
-              await pipeChatToResponses(res, thRes, { model: requestedModel, stream: payload.stream === true });
+              const guarded = await guardUpstream(thRes, `TokenHarbor ${requestedModel}`);
+              if (guarded) {
+                await pipeChatToResponses(res, guarded, { model: requestedModel, stream: payload.stream === true });
+                return;
+              }
+              console.warn(`[Proxy-Responses] TokenHarbor (${requestedModel}) sent no content.`);
+              res.writeHead(504, { 'Content-Type': 'application/json' })
+                .end(JSON.stringify({ error: { message: `TokenHarbor ${requestedModel}: no content (keep-alive only)` } }));
               return;
             }
             const errText = await thRes.text();
@@ -1169,7 +1367,8 @@ data: ${JSON.stringify(data)}
             const orRes = await callOpenRouterResponses([requestedModel], payload);
             if (orRes.ok) {
               console.log(`[Proxy-Responses] OpenRouter (${requestedModel}) succeeded (${orRes.status}). Streaming response.`);
-              return pipeResponse(res, orRes);
+              await commitUpstream(res, orRes, `Responses ${requestedModel}`);
+              return;
             }
             const errText = await orRes.text();
             console.warn(`[Proxy-Responses] OpenRouter (${requestedModel}) error (${orRes.status}): ${errText.slice(0, 150)}`);
@@ -1197,7 +1396,11 @@ data: ${JSON.stringify(data)}
               const orRes = await callOpenRouterResponses(currentBatch, payload);
               if (orRes.ok) {
                 console.log(`[Proxy-Responses] OpenRouter Batch ${i + 1} SUCCEEDED (200).`);
-                return pipeResponse(res, orRes);
+                const committed = await commitUpstream(res, orRes, `Responses Batch ${i + 1}`);
+                if (committed !== false) return;
+                lastStatus = 504;
+                lastErrorText = `OpenRouter Batch ${i + 1} returned no content (keep-alive only)`;
+                continue;
               }
               lastStatus = orRes.status;
               lastErrorText = await orRes.text();
