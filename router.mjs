@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { loadEnv } from './lib/env.mjs';
+import { responsesToChatPayload, pipeChatToResponses } from './lib/responses-translate.mjs';
 
 // Automatically load .env next to this script, falling back to the current working directory
 const __scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -1122,6 +1123,34 @@ data: ${JSON.stringify(data)}
       try {
         const payload = JSON.parse(rawBody);
         const requestedModel = (payload.model || '').trim();
+
+        // Direct explicit TokenHarbor model. TokenHarbor has no /responses endpoint,
+        // so translate to chat/completions and back.
+        const isExplicitTokenHarbor = TOKENHARBOR_FREE_MODELS.includes(requestedModel) ||
+          requestedModel.startsWith('deepseek-') ||
+          requestedModel.startsWith('mimo-');
+
+        if (isExplicitTokenHarbor && TOKENHARBOR_API_KEY) {
+          console.log(`[Proxy-Responses] Routing directly to TokenHarbor: ${requestedModel}`);
+          try {
+            const { body, dropped } = responsesToChatPayload(payload, requestedModel);
+            if (dropped) console.warn(`[Proxy-Responses] Dropped ${dropped} non-function tool(s) for TokenHarbor.`);
+            const thRes = await callTokenHarbor(requestedModel, body);
+            if (thRes.ok) {
+              console.log(`[Proxy-Responses] TokenHarbor (${requestedModel}) succeeded. Streaming.`);
+              await pipeChatToResponses(res, thRes, { model: requestedModel, stream: payload.stream === true });
+              return;
+            }
+            const errText = await thRes.text();
+            console.warn(`[Proxy-Responses] TokenHarbor (${requestedModel}) error (${thRes.status}): ${errText.slice(0, 150)}`);
+            res.writeHead(thRes.status, { 'Content-Type': 'application/json' }).end(errText);
+          } catch (e) {
+            console.error(`[Proxy-Responses] TokenHarbor error: ${e.message}`);
+            if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: `TokenHarbor error: ${e.message}` } }));
+          }
+          return;
+        }
 
         // Direct explicit OpenRouter model
         const isExplicitOpenRouter = requestedModel &&

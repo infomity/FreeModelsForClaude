@@ -4,7 +4,7 @@
 Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model `free-router` and cascades through free models.
 - Anthropic Messages endpoint (`/v1/messages`) for Claude Code (`ANTHROPIC_BASE_URL=http://localhost:8081`, `ANTHROPIC_MODEL=free-router`); cascade order: OpenRouter free models first → TokenHarbor free models (`deepseek-v4.1-flash:free`, `deepseek-v4-flash:free`, `mimo-v2.5:free`) second, if `TOKENHARBOR_API_KEY` is set. TokenHarbor requires Anthropic↔OpenAI message translation (see `anthropicToOpenAIPayload` / `pipeOpenAIToAnthropicStream`).
 - OpenAI chat endpoint (`/v1/chat/completions`) for Cline; cascade order: TokenHarbor free models first → OpenRouter free models (batches of up to 3) second.
-- OpenAI Responses endpoint (`/v1/responses`) for OpenAI Codex CLI (`~/.codex/config.toml` or profile `free-router.config.toml`); providers: OpenRouter (`wire_api = "responses"`).
+- OpenAI Responses endpoint (`/v1/responses`) for OpenAI Codex CLI (`~/.codex/config.toml` or profile `free-router.config.toml`); providers: OpenRouter for `free-router` and OpenRouter ids; explicit `deepseek-*`/`mimo-*` go to TokenHarbor through `lib/responses-translate.mjs` (added 2026-12-18; function tools only; verified on the OCI VM with curl and `codex exec`).
 - Not an MCP server. Keys live in `.env` (never commit).
 - Gemini passthrough (added 2026-12-06, committed 2026-12-07, in `router.mjs`: `routeGemini`/`forwardToGemini`/`geminiCatalog`): POSTs to `/v1/messages`, `/v1/responses`, `/v1/chat/completions` whose `model` is `gemini-api-harness` or `gemini-*` are forwarded verbatim to the api2harness proxy (`API2HARNESS_URL`, default `http://127.0.0.1:8917`; `API2HARNESS_ENABLED=0` disables). `/models` and `/v1/models` append api2harness's models (30s cache, last-known list kept if it is down; provider label `Gemini`). `/health` shows `providers.gemini`. Everything else follows the original handlers (body is buffered and replayed). Key rotation/tier fallback/429 handling stay in `../api2harness`; if 8917 is down, gemini requests get a 502 (`api2harness unreachable`). Verified 2026-12-06: throwaway instance on 8099 (discovery, gemini chat/completions + messages 200, bad-JSON replay reaches original handler), then 8081 restarted; free-router chat/completions still 200. Use via Claude Code: `ANTHROPIC_MODEL=gemini-api-harness` against 8081.
 
@@ -44,6 +44,7 @@ Zero-dependency Node proxy (`router.mjs`, port 8081) that serves a virtual model
 - `scripts/test-all-models.mjs` - live-tests every cascade model on both endpoints (`npm run test:models`).
 - `scripts/proxy.mjs` - start/stop/restart/status/run, autostart installers.
 - `lib/env.mjs` - .env loader.
+- `lib/responses-translate.mjs` - Responses <-> chat/completions translation for TokenHarbor on `/v1/responses`.
 
 ## Next actions / Open items
 1. Optional: re-enable `google/gemma-4-26b-a4b-it:free` once its upstream stops rate-limiting (remove from `EXCLUDED` in `scripts/sync-models.mjs`, run `npm run sync`).

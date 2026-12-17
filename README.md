@@ -41,8 +41,9 @@ SYNC_EXCLUDE=google/gemma-4-26b-a4b-it:free
 3. Exhaustion returns an error.
 
 **Cascade order — Codex CLI (OpenAI Responses `/v1/responses`):**
-1. OpenRouter free models tried in batches of up to 3 (`cascade.json` order).
-2. Exhaustion returns an error.
+1. An explicit TokenHarbor model (`deepseek-*`, `mimo-*`) goes straight to TokenHarbor (if `TOKENHARBOR_API_KEY` is set), translated to and from chat/completions (`lib/responses-translate.mjs`). Only function tools are forwarded; other tool types and image inputs are dropped.
+2. Otherwise OpenRouter free models are tried in batches of up to 3 (`cascade.json` order). `free-router` does not fall back to TokenHarbor here.
+3. Exhaustion returns an error.
 
 ```
 npm run sync:dry   # show the resulting cascade without writing
